@@ -35,9 +35,10 @@
 뉴스든 교과든 **동일 엔진**을 통과한다:
 
 ```
-[지문 읽기/듣기] → ①한 문장 요약 → ②주장(찬반+이유) → ③핵심 단어
+[지문 읽기] → [지문 덮고 떠올리기 3문제] → ①한 문장 요약 → ②주장(찬반+이유) → ③핵심 단어
    → [제출] → 🤖 AI 코치: 되묻기 + 채점(명료성·근거·어휘 0~5)
-   → [🥊 스파링]: AI 반박 → 재반박 → 🏆 판정
+   → [🥊 스파링]: 지문에 근거한 다른 생각 → 상대 말 정리 + 지금 내 생각 → 생각의 움직임 태그
+   → [1·3·7·21일 뒤 피드에서 떠올리기 복습]
    → [다시 쓰기 / 완료]
 성장 탭: 🌱 성장 미러 (처음 vs 최근 글 비교 + AI 성장 코멘트)
 ```
@@ -76,7 +77,7 @@ HANDOFF.md          # ← 이 문서
 ### 5-1. `public/news.json`
 ```jsonc
 {
-  "date": "YYYY-MM-DD",        // 반드시 UTC. 앱이 new Date().toISOString().slice(0,10)와 비교
+  "date": "YYYY-MM-DD",        // KST 기준. 앱이 kstDateStr()와 비교. 다르면 RSS, 그것도 실패하면 지난 지문으로 표시
   "weekday": "월",
   "subject_of_day": "국어 · 비문학",   // lesson일 때
   "weather": { "emoji": "🌦️", "summary": "오후 소나기" },  // 상단 배너 전용(학습 아님)
@@ -86,7 +87,9 @@ HANDOFF.md          # ← 이 문서
     "subject": "국어 · 비문학",
     "unit": "설명하는 글 읽기 [9국02-04]",
     "title_kor": "훅 제목",
-    "summary_kor": "배경\n\n사실\n\n의미",   // 3단락, \n\n 구분
+    "summary_kor": "...",        // 5단락 900~1200자, \n\n 구분
+    "one_line": "이것만은 기억할 한 문장",
+    "recall_quiz": [{ "question":"", "answer":"", "wrong":["",""], "why":"" }],  // 지문 덮고 떠올리기 3문제
     "keywords": ["...", "..."],
     "hanja_terms": [{ "word":"확률","hanja":"確率","gloss":"確 확실할 확 · 率 비율 률 → 뜻" }],
     "check_question": "코치 되물음 시드",
@@ -95,7 +98,7 @@ HANDOFF.md          # ← 이 문서
   }]
 }
 ```
-**앱 렌더 규칙(위반 시 오작동):** `date`=UTC · `summary_kor` HTML 태그 금지 · `detail`≠`title`(뉴스) · 날씨는 `articles`에 넣지 말고 `weather`로.
+**앱 렌더 규칙(위반 시 오작동):** `date`=KST · `summary_kor` HTML 태그 금지 · `detail`≠`title`(뉴스) · 날씨는 `articles`에 넣지 말고 `weather`로.
 
 ### 5-2. Supabase `entries` (주요 컬럼)
 `user_id, date, news_id, news_title, news_category, summary, choice, reason, word, opinion_options`
@@ -111,7 +114,7 @@ HANDOFF.md          # ← 이 문서
 | 엔드포인트 | 역할 | 출력(구조화) |
 |---|---|---|
 | `/api/coach` | 제출 채점 + 되묻기 | `feedback, followup, scores{clarity,evidence,vocab}` |
-| `/api/spar` | `challenge`(반박) / `judge`(판정) | `rebuttal` / `{won, reply}` |
+| `/api/spar` | `challenge`(반박) / `judge`(판정) | `rebuttal` / `{moves[], reply}` |
 | `/api/growth` | 초기 vs 최근 글 성장 코멘트 | `comment, focus` |
 
 **공통 보안 가드(모든 엔드포인트 동일):**
@@ -131,16 +134,17 @@ HANDOFF.md          # ← 이 문서
 | 월 | 국어 · 비문학 | ✅ 검증 코드 `9국02-03/04/05/06/07` |
 | 화 | 과학 | 영역·주제 기반(코드 교체 필요) |
 | 수 | 역사 | 영역·주제 기반 |
-| 목 | 국어 · 문학 | 영역·주제 기반 · **창작 지문만**(저작권) |
+| 목 | 국어 · 문학 | 영역·주제 기반 · 고전 명작 |
 | 금 | 사회 | 영역·주제 기반 |
-| 토·일 | 시사(뉴스) | 기존 엔진, 날씨 제외 |
+| 토·일 | 일반상식 | 신화·종교·예술·금융·철학 |
 
 **생성 흐름(`generate-content.js`):**
 ```
 pickPlan(오늘) → lesson? → 성취기준 고정 → Claude 생성 → 팩트체크(사실+한자) → 저장
                   ↳ 실패/키없음/미온보딩 → buildNews() 뉴스 폴백
 ```
-- **문학**: 실제 작품 인용 금지 → AI 창작 시/이야기. 팩트체크는 한자만.
+- **소재**: `curriculum.js`의 `items`(꼭 알아야 할 기본 상식 목록)를 순서대로 1편씩. 다 쓰면 오래된 것부터 복습.
+- **문학**: 실제 고전의 줄거리와 의미를 새로 풀어 쓴다(원문을 길게 옮기지 않음).
 - **온보딩 게이트**: `curriculum.js`의 `active:false`면 그 교과 요일은 뉴스로 폴백(코드 날조 방지).
 
 ### ▶ 정확한 성취기준 코드로 교체하는 법 (권장 후속)
@@ -174,16 +178,16 @@ pickPlan(오늘) → lesson? → 성취기준 고정 → Claude 생성 → 팩�
 
 1. **코치는 산파** — 정답을 주지 않고 아이 안의 논리를 질문으로 끌어낸다.
 2. **XP는 사고의 질** — 글자 수·접속 횟수는 성공 지표 아님. 명료성·근거·어휘 점수로.
-3. **스파링은 이기는 게 목적이 아님** — 아이가 근거를 대면 시원하게 인정(🏆). 좌절 금지.
+3. **스파링에 승패는 없다**: 상대 이해·근거·인정·조건 구분·입장 수정(가장 큰 보상)을 태그와 XP로 인정. 반드시 지문 내용에 근거.
 4. **정확성 > 완성도** — 사실·한자 훈음은 팩트체크 패스 통과 필수. 불확실하면 뉴스 폴백.
-5. **읽기 저항 배려** — 지문 300~400자·훅 형식·중상 난이도(기간 후 상승). (오디오 TTS는 추후)
+5. **읽기 저항 배려** — 지문 900~1200자(5단락)·짧은 문장·중상 난이도. (오디오 TTS는 추후)
 6. **날씨는 학습 아님** — 상단 배너 알림으로만.
 
 ---
 
 ## 11. 확장 가이드 (자주 하는 작업)
 
-- **교과 추가/수정**: `scripts/curriculum.js`의 `CURRICULUM`만 편집(active·units·topicPool).
+- **교과 추가/수정**: `scripts/curriculum.js`의 `CURRICULUM`만 편집(active·units·items).
 - **난이도 상승**: `curriculum.js`의 `difficulty`(1~4) 조정. 앱은 `difficulty` 필드 렌더만.
 - **코치 톤/채점 바꾸기**: `api/coach.js`의 `SYSTEM`·`RUBRIC_SCHEMA`.
 - **로컬 실행**: `npm i && npm run dev`. 빌드 `npm run build`. (env: `VITE_SUPABASE_URL/ANON_KEY`, 서버함수는 `ANTHROPIC_API_KEY`)
