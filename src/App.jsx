@@ -36,7 +36,7 @@ const coachFetch = (body, ms) => timedPost('/api/coach', body, ms);
    앱 버전 — 코드 변경 시 이 숫자만 올리면
    브라우저 캐시가 자동으로 무효화됩니다
    ────────────────────────────────────────────── */
-const APP_VERSION = '38';
+const APP_VERSION = '39';
 const CACHE_KEY = `ji_news_cache_v${APP_VERSION}`;
 
 /** KST(Asia/Seoul) 기준 오늘 날짜 YYYY-MM-DD.
@@ -510,7 +510,7 @@ function buildVersion(form, coachResult, opinionOptions, versionNum, recall = nu
         scores: coachResult ? coachResult.scores : null,
         followupReply: null,      // 코치 질문에 아이가 답한 내용
         followupReaction: null,   // 그에 대한 코치 반응
-        recall,                   // 지문 덮고 떠올리기 결과 { correct, total }
+        recall,                   // 지문 덮고 떠올리기 결과 { correct, total, missed:[{question,answer,picked}] }
         spar: null,               // { aiChallenge, kidSummary, kidRebuttal, verdict:{moves,reply} } (옛 기록은 verdict.won)
     };
 }
@@ -554,7 +554,7 @@ export default function App() {
     const [form, setForm] = useState({ summary: '', choice: null, reason: '', word: '' });
     // AI 코치 — 제출 후 피드백(피드백 있으면 화면 유지, 다시쓰기 가능)
     const [coach, setCoach] = useState(null);           // { feedback, followup, scores } | null
-    const [recall, setRecall] = useState(null);         // 떠올리기 결과 { correct, total } | null(아직 안 함)
+    const [recall, setRecall] = useState(null);         // 떠올리기 결과 { correct, total, missed } | null(아직 안 함)
     const [coaching, setCoaching] = useState(false);    // 코치 호출 중
     const [coachReaction, setCoachReaction] = useState(null);       // 코치 followup 답장 반응 (string)
     const [followupReacting, setFollowupReacting] = useState(false); // followup 답장 호출 중
@@ -707,6 +707,7 @@ export default function App() {
                 choiceLabel: selected.opinionOptions?.[form.choice] ?? null, // 실제 선택지 라벨(교과 커스텀 선택지 오독 방지)
                 summary: form.summary, choice: form.choice,
                 reason: form.reason, word: form.word,
+                recallMissed: recall?.missed || [],   // 떠올리기에서 틀린 문제 → 되묻는 질문에 연결
             });
             if (r && r.scores) coachResult = r;   // disabled/error/coach_failed는 무시
         } finally {
@@ -854,6 +855,9 @@ export default function App() {
                 followupReply: replyText,
                 followup: followupQ,
                 articleTitle: selected.title,
+                summaryKor: selected.summary_kor,
+                detail: selected.detail,
+                recallMissed: recall?.missed || [],
             });
             if (r && r.reaction) {
                 setCoachReaction(r.reaction);
@@ -871,7 +875,7 @@ export default function App() {
         } finally {
             setFollowupReacting(false);
         }
-    }, [selected, flash]);
+    }, [selected, flash, recall]);
 
     // 스파링 완료 — AI 반박·재반박·판정 전체를 최신 버전에 저장 + 보너스 XP
     const onSparComplete = useCallback((spar) => {
@@ -1166,6 +1170,7 @@ function RecallQuiz({ quiz, oneLine, onDone, doneLabel }) {
     const [qi, setQi] = useState(0);
     const [picked, setPicked] = useState(null);
     const [correct, setCorrect] = useState(0);
+    const [missed, setMissed] = useState([]);
     const finished = qi >= questions.length;
     const q = questions[qi];
 
@@ -1179,7 +1184,7 @@ function RecallQuiz({ quiz, oneLine, onDone, doneLabel }) {
                         <p className="text-[16px] text-foreground leading-relaxed">{oneLine}</p>
                     </div>
                 )}
-                <button type="button" onClick={() => onDone({ correct, total: questions.length })}
+                <button type="button" onClick={() => onDone({ correct, total: questions.length, missed })}
                     className="w-full py-3 rounded-lg font-bold text-[16px] bg-primary text-primary-foreground hover:opacity-90 cursor-pointer press min-h-[48px]">
                     {doneLabel}
                 </button>
@@ -1195,7 +1200,7 @@ function RecallQuiz({ quiz, oneLine, onDone, doneLabel }) {
                     const state = picked === null ? 'idle' : o === q.answer ? 'correct' : o === picked ? 'wrong' : 'dim';
                     return (
                         <button key={o} type="button" disabled={picked !== null}
-                            onClick={() => { setPicked(o); if (o === q.answer) setCorrect((c) => c + 1); }}
+                            onClick={() => { setPicked(o); if (o === q.answer) setCorrect((c) => c + 1); else setMissed((m) => [...m, { question: q.question, answer: q.answer, picked: o }]); }}
                             className={`w-full text-left p-3 rounded-lg border text-[15px] font-medium min-h-[48px] transition-colors
                                 ${state === 'idle' ? 'bg-card border-border text-foreground hover:border-primary/40 cursor-pointer'
                                     : state === 'correct' ? 'bg-primary/12 border-primary text-foreground font-bold'

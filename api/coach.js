@@ -19,8 +19,10 @@ const RUBRIC_SCHEMA = {
     type: 'object',
     additionalProperties: false,
     properties: {
-        feedback: { type: 'string', description: '반말 2문장 이내. 답 대신 되묻기.' },
-        followup: { type: 'string', description: '다시 생각하게 만드는 질문 1개' },
+        // 먼저 지문과 대조하게 하는 칸(화면에는 안 보냄). 채점보다 앞에 있어야 효과가 있다.
+        misread: { type: 'string', description: '아이 글에서 지문과 사실이 다른 부분과 지문의 실제 내용. 없으면 빈 문자열. 의견 차이나 빠뜨린 내용은 해당 없음.' },
+        feedback: { type: 'string', description: '반말 2문장 이내. misread가 있으면 그것부터 부드럽게 바로잡고, 없으면 답 대신 되묻기.' },
+        followup: { type: 'string', description: '다시 생각하게 만드는 질문 1개. 떠올리기에서 틀린 내용이 있으면 그 내용과 연결한다.' },
         scores: {
             type: 'object',
             additionalProperties: false,
@@ -32,7 +34,7 @@ const RUBRIC_SCHEMA = {
             required: ['clarity', 'evidence', 'vocab'],
         },
     },
-    required: ['feedback', 'followup', 'scores'],
+    required: ['misread', 'feedback', 'followup', 'scores'],
 };
 
 const SYSTEM = `너는 한국 중학생의 논술 코치 "형"이다.
@@ -40,17 +42,29 @@ const SYSTEM = `너는 한국 중학생의 논술 코치 "형"이다.
 1. 답을 대신 써주지 마라. 아이 안의 생각을 질문으로 끌어내라(산파).
 2. 글자 수가 아니라 근거의 구체성과 논리를 본다. "그냥","좋아서" 같은 빈 근거는 반드시 되물어라.
 3. 반말. 2문장 이내. 짧고 즉각적으로. 훈계 금지, 기 살리기.
+4. 아이가 지문과 다른 사실을 썼으면 그것부터 부드럽게 바로잡아라. 지문에 뭐라고 나오는지만 짧게 알려 주고, 요약을 대신 고쳐 쓰지는 마라. 의견이 너와 다른 것은 틀린 게 아니다.
+5. 지문에 없는 내용을 지문에 있는 것처럼 말하지 마라.
 scores는 실제 사고의 질로 매겨라(길다고 무조건 고점 아님).`;
 
 const ALLOWED_ORIGIN = [/\.vercel\.app$/, /^https?:\/\/localhost(:\d+)?$/, /^https?:\/\/127\.0\.0\.1(:\d+)?$/];
 const clampScore = (n) => Math.max(0, Math.min(5, Math.round(Number(n) || 0)));
 const OPINIONS = ['찬성', '반대', '기타'];
 
+// 떠올리기 퀴즈에서 틀린 문제 → 프롬프트 한 덩어리 (없거나 옛 앱이 보낸 요청이면 빈 문자열)
+const missedText = (raw) => {
+    const cut = (v) => String(v || '').replace(/\s+/g, ' ').slice(0, 200).trim();
+    const lines = (Array.isArray(raw) ? raw : []).slice(0, 3)
+        .map((m) => ({ q: cut(m?.question), a: cut(m?.answer), p: cut(m?.picked) }))
+        .filter((m) => m.q && m.a)
+        .map((m) => `- ${m.q} / 아이가 고른 답: ${m.p} / 정답: ${m.a}`);
+    return lines.length ? `[떠올리기에서 틀린 문제]\n${lines.join('\n')}\n` : '';
+};
+
 const REACTION_SCHEMA = {
     type: 'object',
     additionalProperties: false,
     properties: {
-        reaction: { type: 'string', description: '반말 1~2문장. 아이 답변 인정/격려 + 필요하면 한 마디 더 밀기. 훈계 금지.' },
+        reaction: { type: 'string', description: '반말 1~2문장. 지문과 다른 사실을 말했으면 부드럽게 바로잡고, 맞으면 지문 내용과 이어 인정/격려. 훈계 금지.' },
     },
     required: ['reaction'],
 };
@@ -89,6 +103,8 @@ export default async function handler(req, res) {
 
     // 가드 ④ 입력 검증 + 길이 상한
     const b = (req.body && typeof req.body === 'object') ? req.body : {};
+    const passage = String(b.summaryKor || b.detail || '').slice(0, 4000);
+    const missed = missedText(b.recallMissed);
 
     // ── followupReply 모드: 코치 질문에 대한 아이 답변 → 짧은 반응 반환 ──
     const followupReply = String(b.followupReply || '').slice(0, 300).trim();
@@ -104,7 +120,7 @@ export default async function handler(req, res) {
                 system: SYSTEM,
                 messages: [{
                     role: 'user',
-                    content: `[기사] ${articleTitle}\n[코치 질문] ${followupQ}\n[아이 답변] ${followupReply}\n\n아이 답변에 한 마디로 반응해.`,
+                    content: `[지문/기사] ${articleTitle}\n${passage ? `[본문] ${passage}\n` : ''}${missed}[코치 질문] ${followupQ}\n[아이 답변] ${followupReply}\n\n아이 답변에 한 마디로 반응해.`,
                 }],
             });
             const text = (msg.content.find((c) => c.type === 'text') || {}).text || '{}';
@@ -119,7 +135,6 @@ export default async function handler(req, res) {
     // ── guide 모드: 2번 이상 시도해도 어려운 아이에게 예시 답안(정답지) ──
     if (b.mode === 'guide') {
         const title = String(b.articleTitle || '').slice(0, 300);
-        const passage = String(b.summaryKor || b.detail || '').slice(0, 4000);
         const argClaim = String(b.argumentClaim || '').slice(0, 300).trim();
         const checkQ = String(b.checkQuestion || '').slice(0, 500);
         const tried = String(b.summary || '').slice(0, 500).trim();
@@ -158,7 +173,6 @@ ${passage ? `[본문] ${passage}\n` : ''}${argClaim ? `[주장 질문] ${argClai
     const reason = String(b.reason || '').slice(0, 500).trim();
     const word = String(b.word || '').slice(0, 100).trim();
     const title = String(b.articleTitle || '').slice(0, 300);
-    const passage = String(b.summaryKor || b.detail || '').slice(0, 4000);
     const checkQ = String(b.checkQuestion || '').slice(0, 500);
     const argClaim = String(b.argumentClaim || '').slice(0, 300).trim();  // 교과 '나의 주장' 질문
     const choice = Number.isInteger(b.choice) ? b.choice : null;
@@ -178,12 +192,16 @@ ${passage ? `[본문] ${passage}\n` : ''}${argClaim ? `[주장 질문] ${argClai
             messages: [{
                 role: 'user',
                 content: `[지문/기사] ${title}
-${passage ? `[본문] ${passage}\n` : ''}${argClaim ? `[나의 주장 질문] ${argClaim}\n` : ''}${checkQ ? `[되물음 시드] ${checkQ}\n` : ''}--- 아이가 쓴 것 ---
+${passage ? `[본문] ${passage}\n` : ''}${argClaim ? `[나의 주장 질문] ${argClaim}\n` : ''}${checkQ ? `[되물음 시드] ${checkQ}\n` : ''}${missed}--- 아이가 쓴 것 ---
 ① 한 문장 요약: ${summary}
 ② ${argClaim ? '나의 주장' : '의견'}: ${stance} / 이유: ${reason}
 ③ 핵심 단어: ${word}
 
-세 가지를 채점하고, 가장 약한 부분 하나만 골라 되물어라.`,
+세 가지를 채점하고 하나만 골라 되물어라. 고르는 순서:
+1) 지문과 사실이 다르게 쓴 부분${missed ? `
+2) 떠올리기에서 틀린 내용(아이가 글에서 이미 바르게 썼으면 건너뛴다. 정답을 그대로 말해 주지 말고 다시 떠올리게 묻는다)
+3)` : `
+2)`} 가장 약한 부분`,
             }],
         });
 
