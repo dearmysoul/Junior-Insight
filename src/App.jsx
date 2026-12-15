@@ -198,6 +198,8 @@ async function fetchNewsJson() {
                     unit: a.unit || null,              // 성취 단원
                     hanjaTerms: a.hanja_terms || [],   // [{word,hanja,gloss}]
                     checkQuestion: a.check_question || null, // 코치 되물음 시드
+                    oneLine: a.one_line || null,       // 이것만은 기억할 한 문장
+                    recallQuiz: a.recall_quiz || [],   // 지문 덮고 떠올리기 [{question,answer,wrong,why}]
                     argument: (a.argument && a.argument.claim && a.argument.options?.length)
                         ? { claim: a.argument.claim, options: a.argument.options }
                         : null, // "나의 주장" 쟁점(있으면 lesson)
@@ -494,7 +496,7 @@ function StepLabel({ n, text, color, required }) {
    어떻게 고쳐 썼는지(followup·스파링 포함) 전 과정을 보존한다.
    ────────────────────────────────────────────── */
 const OPINION_FALLBACK = ['찬성한다', '반대한다', '기타 의견이 있다'];
-function buildVersion(form, coachResult, opinionOptions, versionNum) {
+function buildVersion(form, coachResult, opinionOptions, versionNum, recall = null) {
     return {
         version: versionNum,
         at: Date.now(),
@@ -508,7 +510,8 @@ function buildVersion(form, coachResult, opinionOptions, versionNum) {
         scores: coachResult ? coachResult.scores : null,
         followupReply: null,      // 코치 질문에 아이가 답한 내용
         followupReaction: null,   // 그에 대한 코치 반응
-        spar: null,               // { aiChallenge, kidRebuttal, verdict:{won,reply} }
+        recall,                   // 지문 덮고 떠올리기 결과 { correct, total }
+        spar: null,               // { aiChallenge, kidSummary, kidRebuttal, verdict:{moves,reply} } (옛 기록은 verdict.won)
     };
 }
 /** history 배열의 마지막(현재) 버전에 patch를 병합한 새 배열 반환 */
@@ -532,6 +535,8 @@ function buildSource(a) {
         hanjaTerms: Array.isArray(a.hanjaTerms) ? a.hanjaTerms : [],
         keywords: Array.isArray(a.keywords) ? a.keywords : [],
         checkQuestion: a.checkQuestion || null,
+        oneLine: a.oneLine || null,
+        recallQuiz: Array.isArray(a.recallQuiz) ? a.recallQuiz : [],
         argument: a.argument || null,
         url: a.url || null,
         sourceName: a.source || null,
@@ -549,6 +554,7 @@ export default function App() {
     const [form, setForm] = useState({ summary: '', choice: null, reason: '', word: '' });
     // AI 코치 — 제출 후 피드백(피드백 있으면 화면 유지, 다시쓰기 가능)
     const [coach, setCoach] = useState(null);           // { feedback, followup, scores } | null
+    const [recall, setRecall] = useState(null);         // 떠올리기 결과 { correct, total } | null(아직 안 함)
     const [coaching, setCoaching] = useState(false);    // 코치 호출 중
     const [coachReaction, setCoachReaction] = useState(null);       // 코치 followup 답장 반응 (string)
     const [followupReacting, setFollowupReacting] = useState(false); // followup 답장 호출 중
@@ -666,6 +672,7 @@ export default function App() {
         setGuide(null);
         // 이미 완료한 기사면 기존 입력값 불러오기
         const existing = entries.find(e => e.newsId === n.id);
+        setRecall(existing?.history?.[0]?.recall || null);
         if (existing) {
             setForm({
                 summary: existing.summary,
@@ -710,7 +717,7 @@ export default function App() {
         // 버전 스냅샷 누적 — 다시 쓰기면 기존 history에 새 버전 추가(이전 버전·피드백 보존)
         const existingEntry = entries.find(e => e.newsId === selected.id);
         const priorHistory = Array.isArray(existingEntry?.history) ? existingEntry.history : [];
-        const history = [...priorHistory, buildVersion(form, coachResult, selected.opinionOptions, priorHistory.length + 1)];
+        const history = [...priorHistory, buildVersion(form, coachResult, selected.opinionOptions, priorHistory.length + 1, recall)];
         const newEntry = {
             id: Date.now(), date: todayStr,
             newsId: selected.id, newsTitle: selected.title, newsCategory: selected.category,
@@ -787,7 +794,7 @@ export default function App() {
             setTab('news');
             window.scrollTo({ top: 0, behavior: 'smooth' });
         }
-    }, [form, selected, entries, flash]);
+    }, [form, selected, entries, flash, recall]);
 
     // 코치 피드백 보고 다시 도전 (입력값 유지)
     const redoMission = useCallback(() => {
@@ -867,7 +874,7 @@ export default function App() {
     }, [selected, flash]);
 
     // 스파링 완료 — AI 반박·재반박·판정 전체를 최신 버전에 저장 + 보너스 XP
-    const onSparComplete = useCallback((spar, won) => {
+    const onSparComplete = useCallback((spar) => {
         setLastEntry((prev) => {
             if (!prev) return prev;
             const updated = {
@@ -879,8 +886,17 @@ export default function App() {
             setEntries((p) => p.map((e) => (e.newsId === updated.newsId ? updated : e)));
             return updated;
         });
-        setStats((p) => { const next = { ...p, xp: p.xp + 5 }; saveStats(next); return next; });
-        flash(won ? '🏆 스파링 승리! +5 XP' : '💪 스파링 완료! +5 XP');
+        // 이겼는지가 아니라 생각이 어떻게 움직였는지로 보상(입장 수정이 가장 크다)
+        const xp = 2 + spar.verdict.moves.reduce((sum, m) => sum + (SPAR_MOVES[m]?.xp || 0), 0);
+        setStats((p) => { const next = { ...p, xp: p.xp + xp }; saveStats(next); return next; });
+        flash(`스파링 완료! +${xp} XP`);
+    }, [flash]);
+
+    // 지문 덮고 떠올리기 / 지난 지문 복습: 맞힌 개수만큼 XP
+    const addRecallXp = useCallback((correct) => {
+        if (!correct) return;
+        setStats((p) => { const next = { ...p, xp: p.xp + correct }; saveStats(next); return next; });
+        flash(`기억해 냈어! +${correct} XP`);
     }, [flash]);
 
     const lvlTitle = levelInfo(stats.xp).title;
@@ -945,6 +961,7 @@ export default function App() {
                         staleDate={staleDate}
                         entries={entries}
                         onMission={startMission}
+                        onReviewed={addRecallXp}
                     />
                 )}
                 {tab === 'write' && selected && (
@@ -952,6 +969,8 @@ export default function App() {
                         news={selected}
                         form={form}
                         setForm={setForm}
+                        recall={recall}
+                        onRecallDone={(r) => { setRecall(r); addRecallXp(r.correct); }}
                         submit={submit}
                         coach={coach}
                         coaching={coaching}
@@ -980,7 +999,7 @@ export default function App() {
 /* ============================================
    NEWS FEED
    ============================================ */
-function NewsFeed({ news, weather, loading, error, staleDate, entries, onMission }) {
+function NewsFeed({ news, weather, loading, error, staleDate, entries, onMission, onReviewed }) {
     const today = kstDateStr();
     const todayKr = new Date().toLocaleDateString('ko-KR');
     // 오늘 완료한 모든 entries
@@ -1017,6 +1036,8 @@ function NewsFeed({ news, weather, loading, error, staleDate, entries, onMission
                     <span className="text-muted-foreground truncate">· {weather.summary}</span>
                 </div>
             )}
+
+            {!loading && <ReviewCard entries={entries} onReviewed={onReviewed} />}
 
             {/* 페이지 타이틀 */}
             <div className="flex items-end justify-between pb-2 border-b border-border">
@@ -1137,33 +1158,169 @@ function NewsFeed({ news, weather, loading, error, staleDate, entries, onMission
    WRITE (MISSION) VIEW
    3개 미션 모두 필수 입력, 6개 뉴스 중 1개 완료 = 오늘 미션 완료
    ============================================ */
-/* AI 스파링 — 반박 → 재반박 → 판정 (코치 확장). 자체 상태 관리 */
+/* ── 떠올리기(인출 연습) ──────────────────────────────────────
+   읽은 직후 지문을 덮고 3문제, 이후 1·3·7·21일 뒤에 같은 문제로 복습한다.
+   문제는 지문과 함께 미리 만들어져 있어 AI 호출이 없다. */
+function RecallQuiz({ quiz, oneLine, onDone, doneLabel }) {
+    const questions = useMemo(() => quiz.map((q) => ({ ...q, options: shuffleArr([q.answer, ...q.wrong]) })), [quiz]);
+    const [qi, setQi] = useState(0);
+    const [picked, setPicked] = useState(null);
+    const [correct, setCorrect] = useState(0);
+    const finished = qi >= questions.length;
+    const q = questions[qi];
+
+    if (finished) {
+        return (
+            <div className="space-y-3">
+                <p className="text-[17px] font-bold text-foreground">{questions.length}문제 중 {correct}개를 기억했어.</p>
+                {oneLine && (
+                    <div className="bg-accent/40 border border-border rounded-lg p-3">
+                        <p className="text-[13px] font-bold text-primary mb-1">이것만은 기억하자</p>
+                        <p className="text-[16px] text-foreground leading-relaxed">{oneLine}</p>
+                    </div>
+                )}
+                <button type="button" onClick={() => onDone({ correct, total: questions.length })}
+                    className="w-full py-3 rounded-lg font-bold text-[16px] bg-primary text-primary-foreground hover:opacity-90 cursor-pointer press min-h-[48px]">
+                    {doneLabel}
+                </button>
+            </div>
+        );
+    }
+    return (
+        <div className="space-y-3">
+            <p className="text-[13px] text-muted-foreground tabular-nums">{qi + 1} / {questions.length}</p>
+            <p className="text-[17px] font-bold text-foreground leading-snug">{q.question}</p>
+            <div className="space-y-2">
+                {q.options.map((o) => {
+                    const state = picked === null ? 'idle' : o === q.answer ? 'correct' : o === picked ? 'wrong' : 'dim';
+                    return (
+                        <button key={o} type="button" disabled={picked !== null}
+                            onClick={() => { setPicked(o); if (o === q.answer) setCorrect((c) => c + 1); }}
+                            className={`w-full text-left p-3 rounded-lg border text-[15px] font-medium min-h-[48px] transition-colors
+                                ${state === 'idle' ? 'bg-card border-border text-foreground hover:border-primary/40 cursor-pointer'
+                                    : state === 'correct' ? 'bg-primary/12 border-primary text-foreground font-bold'
+                                    : state === 'wrong' ? 'bg-destructive/10 border-destructive text-foreground'
+                                    : 'bg-card border-border text-muted-foreground'}`}>
+                            {o}
+                        </button>
+                    );
+                })}
+            </div>
+            {picked !== null && (
+                <>
+                    <p className="text-[15px] text-foreground leading-relaxed" role="status">
+                        <span className="font-bold">{picked === q.answer ? '맞았어.' : `정답은 "${q.answer}".`}</span> {q.why}
+                    </p>
+                    <button type="button" onClick={() => { setQi(qi + 1); setPicked(null); }}
+                        className="w-full py-2.5 rounded-lg font-bold text-[15px] bg-primary text-primary-foreground hover:opacity-90 cursor-pointer press min-h-[44px]">
+                        {qi + 1 >= questions.length ? '결과 보기' : '다음 문제'}
+                    </button>
+                </>
+            )}
+        </div>
+    );
+}
+
+const RECALL_KEY = 'ji_recall_review_v1';
+const RECALL_DAYS = [1, 3, 7, 21];
+const kstDay = (ms) => Math.floor((ms + 9 * 3600 * 1000) / 86400000);
+/** 복습할 때가 된 지난 지문 중 가장 많이 밀린 1편 */
+function dueRecall(entries, review) {
+    const today = kstDay(Date.now());
+    let best = null, bestLate = -1;
+    entries.forEach((e) => {
+        const readAt = e.history?.[0]?.at;
+        if (!readAt || !e.source?.recallQuiz?.length) return;
+        const r = review[e.newsId] || { step: 0, last: readAt };
+        if (r.step >= RECALL_DAYS.length) return;   // 복습 완료
+        const late = today - kstDay(r.last) - RECALL_DAYS[r.step];
+        if (late > bestLate) { bestLate = late; best = e; }
+    });
+    return best;
+}
+/** 피드 상단: 지난 지문 복습 카드(하루에 밀린 것부터 1편씩) */
+function ReviewCard({ entries, onReviewed }) {
+    const [review, setReview] = useState(() => { try { return JSON.parse(localStorage.getItem(RECALL_KEY)) || {}; } catch { return {}; } });
+    const [open, setOpen] = useState(false);
+    const entry = useMemo(() => {
+        const doneToday = Object.values(review).some((r) => kstDay(r.last) === kstDay(Date.now()));
+        return doneToday ? null : dueRecall(entries, review);
+    }, [entries, review]);
+    if (!entry) return null;
+
+    const finish = ({ correct, total }) => {
+        const step = review[entry.newsId]?.step || 0;
+        // 다 맞히면 다음 간격으로, 하나라도 틀리면 1일 뒤부터 다시
+        const next = { ...review, [entry.newsId]: { step: correct === total ? step + 1 : 0, last: Date.now() } };
+        try { localStorage.setItem(RECALL_KEY, JSON.stringify(next)); } catch { /* 무시 */ }
+        setReview(next);
+        setOpen(false);
+        onReviewed?.(correct);
+    };
+    return (
+        <section className="bg-card border border-border rounded-xl p-4" aria-label="지난 지문 복습">
+            <p className="text-[13px] font-bold text-primary mb-1">기억나?</p>
+            <p className="text-[16px] font-bold text-foreground leading-snug mb-3">{entry.newsTitle}</p>
+            {open
+                ? <RecallQuiz key={entry.newsId} quiz={entry.source.recallQuiz} oneLine={entry.source.oneLine} onDone={finish} doneLabel="복습 끝내기" />
+                : (
+                    <button type="button" onClick={() => setOpen(true)}
+                        className="w-full sm:w-auto px-4 py-2.5 rounded-lg font-bold text-[15px] bg-primary text-primary-foreground hover:opacity-90 cursor-pointer press min-h-[44px]">
+                        안 보고 떠올려 보기
+                    </button>
+                )}
+        </section>
+    );
+}
+
+/* AI 스파링: 다른 생각 만나기 → 상대 말 정리 + 지금 내 생각 → 생각의 움직임 판정. 자체 상태 관리 */
+const SPAR_MOVES = {
+    fair_summary: { label: '상대 말을 정확히 이해함', xp: 2 },
+    evidence: { label: '지문에서 근거를 찾음', xp: 1 },
+    concede: { label: '맞는 점을 인정함', xp: 2 },
+    condition: { label: '어떤 경우에 맞는지 나눔', xp: 2 },
+    revise: { label: '근거를 대고 생각을 고침', xp: 4 },
+};
+function MoveTags({ moves }) {
+    const known = (moves || []).filter((m) => SPAR_MOVES[m]);
+    if (known.length === 0) return null;
+    return (
+        <div className="flex flex-wrap gap-1.5">
+            {known.map((m) => (
+                <span key={m} className="text-[13px] font-semibold px-2 py-1 rounded-md bg-primary/10 border border-primary/30 text-foreground">{SPAR_MOVES[m].label}</span>
+            ))}
+        </div>
+    );
+}
 function SparPanel({ news, form, onComplete }) {
     const [phase, setPhase] = useState('idle');   // idle | challenge | done
     const [loading, setLoading] = useState(false);
     const [aiRebuttal, setAiRebuttal] = useState('');
+    const [kidSummary, setKidSummary] = useState('');
     const [kidText, setKidText] = useState('');
-    const [verdict, setVerdict] = useState(null);  // { won, reply }
+    const [verdict, setVerdict] = useState(null);  // { moves, reply }
     const [unavailable, setUnavailable] = useState(false);
 
-    const call = (body) => timedPost('/api/spar', body);
-
+    const base = {
+        articleTitle: news.title, summaryKor: news.summary_kor, detail: news.detail,
+        claim: news.argument?.claim || '', choiceLabel: news.opinionOptions?.[form.choice] || '', reason: form.reason,
+    };
     const startSpar = async () => {
         setLoading(true);
-        const r = await call({ action: 'challenge', articleTitle: news.title, summaryKor: news.summary_kor, detail: news.detail, choice: form.choice, reason: form.reason });
+        const r = await timedPost('/api/spar', { ...base, action: 'challenge' });
         setLoading(false);
         if (r && r.rebuttal) { setAiRebuttal(r.rebuttal); setPhase('challenge'); }
         else setUnavailable(true);   // 키 미등록/실패 → 스파링 숨김
     };
-    const sendRebuttal = async () => {
-        if (!kidText.trim()) return;
+    const ready = kidSummary.trim() && kidText.trim();
+    const send = async () => {
+        if (!ready) return;
         setLoading(true);
-        const r = await call({ action: 'judge', articleTitle: news.title, aiRebuttal, kidRebuttal: kidText, choice: form.choice, reason: form.reason });
+        const r = await timedPost('/api/spar', { ...base, action: 'judge', aiRebuttal, kidSummary, kidRebuttal: kidText });
         setLoading(false);
-        const v = r && typeof r.won === 'boolean' ? r : { won: false, reply: '좋은 시도였어. 다음엔 근거를 하나 더 얹어보자!' };
+        const v = r && Array.isArray(r.moves) ? { moves: r.moves, reply: r.reply } : { moves: [], reply: '끝까지 생각해 본 것만으로 충분해. 지금은 판정을 불러오지 못했어.' };
         setVerdict(v); setPhase('done');
-        // 스파링 전체(코치 반박·내 재반박·판정)를 기록으로 전달
-        onComplete?.({ aiChallenge: aiRebuttal, kidRebuttal: kidText.trim(), verdict: v }, v.won);
+        onComplete?.({ aiChallenge: aiRebuttal, kidSummary: kidSummary.trim(), kidRebuttal: kidText.trim(), verdict: v });
     };
 
     if (unavailable) return null;
@@ -1171,49 +1328,69 @@ function SparPanel({ news, form, onComplete }) {
     if (phase === 'idle') {
         return (
             <button type="button" onClick={startSpar} disabled={loading}
-                className="w-full py-3 rounded-lg font-bold text-[16px] border-2 border-dashed border-primary/40 text-primary bg-primary/5 hover:bg-primary/10 cursor-pointer press min-h-[48px] flex items-center justify-center gap-2 disabled:opacity-60 disabled:cursor-wait">
-                {loading ? '코치가 벼르는 중… 🥊' : '🥊 코치와 한판 붙기 (스파링)'}
+                className="w-full py-3 rounded-lg font-bold text-[16px] border border-primary/40 text-primary bg-primary/5 hover:bg-primary/10 cursor-pointer press min-h-[48px] disabled:opacity-60 disabled:cursor-wait">
+                {loading ? '코치가 다른 생각을 준비하는 중…' : '스파링: 나와 다른 생각 만나기'}
             </button>
         );
     }
+    const inputCls = 'w-full p-3 rounded-md border border-input bg-background text-[15px] leading-relaxed text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-primary resize-none';
     return (
         <div className="bg-card border border-border rounded-xl p-4 space-y-3 animate-slide-up">
-            {/* AI 반박 */}
-            <div className="flex gap-3">
-                <span className="w-8 h-8 rounded-full shrink-0 bg-gradient-to-br from-orange-400 to-red-500 flex items-center justify-center text-[17px]">🥊</span>
-                <div>
-                    <p className="text-[14px] font-bold text-foreground">코치의 반박</p>
-                    <p className="text-[15px] text-foreground mt-1 leading-relaxed">{aiRebuttal}</p>
-                </div>
+            <div>
+                <p className="text-[14px] font-bold text-foreground">코치의 다른 생각</p>
+                <p className="text-[15px] text-foreground mt-1 leading-relaxed">{aiRebuttal}</p>
             </div>
             {phase === 'challenge' && (
                 <>
-                    <textarea rows={2} value={kidText} onChange={(e) => setKidText(e.target.value)}
-                        placeholder="여기에 재반박! 네 근거로 받아쳐봐."
-                        className="w-full p-3 rounded-md border border-input bg-background text-[15px] leading-relaxed text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-primary resize-none" />
-                    <button type="button" onClick={sendRebuttal} disabled={loading || !kidText.trim()}
+                    <label className="block">
+                        <span className="block text-[14px] font-semibold text-foreground mb-1.5">코치 말을 네 말로 정리하면?</span>
+                        <textarea rows={2} value={kidSummary} onChange={(e) => setKidSummary(e.target.value)} placeholder="코치는 ~라고 생각한다" className={inputCls} />
+                    </label>
+                    <label className="block">
+                        <span className="block text-[14px] font-semibold text-foreground mb-1.5">듣고 나니 지금 네 생각은?</span>
+                        <textarea rows={3} value={kidText} onChange={(e) => setKidText(e.target.value)} placeholder="그대로여도 좋고, 바뀌어도 좋아. 지문에서 이유를 찾아 봐." className={inputCls} />
+                    </label>
+                    <button type="button" onClick={send} disabled={loading || !ready}
                         className="w-full py-2.5 rounded-lg font-bold text-[15px] bg-primary text-primary-foreground hover:opacity-90 cursor-pointer press min-h-[44px] disabled:opacity-50 disabled:cursor-not-allowed">
-                        {loading ? '코치가 판정 중…' : '반박 보내기 →'}
+                        {loading ? '코치가 읽는 중…' : '내 생각 보내기'}
                     </button>
                 </>
             )}
             {phase === 'done' && verdict && (
-                <div className={`rounded-lg p-3 ${verdict.won ? 'bg-secondary/15 border border-secondary/30' : 'bg-accent/50 border border-border'}`}>
-                    <p className="text-[16px] font-extrabold tracking-tight">{verdict.won ? '🏆 네가 이겼다!' : '💪 좋은 승부였어'}</p>
-                    <p className="text-[15px] text-foreground mt-1 leading-relaxed">{verdict.reply}</p>
+                <div className="rounded-lg p-3 bg-accent/40 border border-border space-y-2">
+                    <MoveTags moves={verdict.moves} />
+                    <p className="text-[15px] text-foreground leading-relaxed">{verdict.reply}</p>
                 </div>
             )}
         </div>
     );
 }
 
-function WriteView({ news, form, setForm, submit, coach, coaching, coachReaction, followupReacting, onFollowupReply, guide, guiding, onGuide, attempts, onRedo, onDone, onSparComplete, goBack, isDone }) {
+function WriteView({ news, form, setForm, recall, onRecallDone, submit, coach, coaching, coachReaction, followupReacting, onFollowupReply, guide, guiding, onGuide, attempts, onRedo, onDone, onSparComplete, goBack, isDone }) {
     const isLesson = news.type === 'lesson';
     const textNoun = isLesson ? '지문' : '기사';
     const claim = news.argument?.claim;
     const clearForm = () => setForm({ summary: '', choice: null, reason: '', word: '' });
     const [followupText, setFollowupText] = useState('');
     useEffect(() => { if (!coach) setFollowupText(''); }, [coach]);
+    // 읽기 → 지문 덮고 떠올리기 → 미션(요약·주장·스파링). 떠올리기를 마쳐야 미션이 열린다.
+    const [recalling, setRecalling] = useState(false);
+    const needsRecall = news.recallQuiz?.length > 0 && !recall && !isDone;
+    if (needsRecall && recalling) {
+        return (
+            <div className="animate-slide-right pb-20 md:pb-0 max-w-xl">
+                <button onClick={() => setRecalling(false)}
+                    className="flex items-center gap-1 text-[15px] font-medium text-muted-foreground hover:text-foreground transition-colors duration-200 mb-4 cursor-pointer h-11">
+                    <ArrowLeft size={15} aria-hidden="true" /> 지문 다시 읽기
+                </button>
+                <div className="bg-card border border-border rounded-xl p-5">
+                    <h2 className="text-[20px] font-extrabold tracking-tight text-foreground mb-4">지문을 덮고 떠올려 보자</h2>
+                    <RecallQuiz quiz={news.recallQuiz} oneLine={news.oneLine} doneLabel="미션 하러 가기"
+                        onDone={(r) => { onRecallDone(r); window.scrollTo({ top: 0 }); }} />
+                </div>
+            </div>
+        );
+    }
     return (
         <div className="animate-slide-right pb-20 md:pb-0">
             {/* 뒤로가기 */}
@@ -1227,7 +1404,7 @@ function WriteView({ news, form, setForm, submit, coach, coaching, coachReaction
             <div className="flex flex-col md:flex-row gap-4 items-start">
 
                 {/* ══ 좌측: 기사 요약 영역 ══ */}
-                <div className="w-full md:w-[46%] md:sticky md:top-6 flex-shrink-0">
+                <div className="w-full md:w-[46%] md:sticky md:top-6 md:max-h-[calc(100vh-3rem)] md:overflow-y-auto flex-shrink-0">
                     <div className="bg-card border border-border rounded-xl p-5">
                         {/* 뱃지 + 국가 */}
                         <div className="flex flex-wrap items-center gap-2 mb-3">
@@ -1310,6 +1487,16 @@ function WriteView({ news, form, setForm, submit, coach, coaching, coachReaction
                 </div>
 
                 {/* ══ 우측: 미션 입력 영역 ══ */}
+                {needsRecall ? (
+                    <div className="w-full md:flex-1 bg-card border border-border rounded-xl p-5">
+                        <p className="text-[17px] font-bold text-foreground mb-1">다 읽었으면 지문을 덮고 세 문제</p>
+                        <p className="text-[15px] text-muted-foreground leading-relaxed mb-4">떠올려 본 내용이 훨씬 오래 남아. 끝나면 미션이 열려.</p>
+                        <button type="button" onClick={() => { setRecalling(true); window.scrollTo({ top: 0 }); }}
+                            className="w-full py-3 rounded-lg font-bold text-[16px] bg-primary text-primary-foreground hover:opacity-90 cursor-pointer press min-h-[48px]">
+                            다 읽었어
+                        </button>
+                    </div>
+                ) : (
                 <div className="w-full md:flex-1 space-y-3">
                     {/* 미션 1: 한 문장 요약 */}
                     <div className="bg-card border border-border rounded-lg p-4">
@@ -1492,6 +1679,7 @@ function WriteView({ news, form, setForm, submit, coach, coaching, coachReaction
                         </div>
                     )}
                 </div>
+                )}
 
             </div>
         </div>
@@ -1744,6 +1932,7 @@ function VersionCard({ v, total }) {
                 <p><span className="text-muted-foreground">📝 요약 </span><span className="text-foreground">{v.summary}</span></p>
                 <p><span className="text-muted-foreground">💬 의견 </span><span className="font-semibold text-primary">{v.choiceLabel}</span> <span className="text-muted-foreground">— {v.reason}</span></p>
                 <p><span className="text-muted-foreground">🔑 단어 </span><span className="text-foreground font-semibold">{v.word}</span></p>
+                {v.recall && <p><span className="text-muted-foreground">떠올리기 </span><span className="text-foreground font-semibold tabular-nums">{v.recall.total}문제 중 {v.recall.correct}개</span></p>}
             </div>
             {v.feedback && (
                 <div className="mt-2 bg-accent/30 border border-border rounded-md p-2.5">
@@ -1763,8 +1952,14 @@ function VersionCard({ v, total }) {
                 <div className="mt-2 bg-card border border-border rounded-md p-2.5 space-y-1">
                     <p className="text-[13px] font-bold text-foreground">🥊 스파링</p>
                     {v.spar.aiChallenge && <p className="text-[13.5px] text-muted-foreground">코치 반박: {v.spar.aiChallenge}</p>}
-                    {v.spar.kidRebuttal && <p className="text-[13.5px] text-foreground">내 재반박: {v.spar.kidRebuttal}</p>}
-                    {v.spar.verdict && (
+                    {v.spar.kidSummary && <p className="text-[13.5px] text-foreground">내가 정리한 코치 말: {v.spar.kidSummary}</p>}
+                    {v.spar.kidRebuttal && <p className="text-[13.5px] text-foreground">{v.spar.verdict?.moves ? '듣고 난 내 생각' : '내 재반박'}: {v.spar.kidRebuttal}</p>}
+                    {v.spar.verdict?.moves ? (
+                        <div className="space-y-1.5 pt-1">
+                            <MoveTags moves={v.spar.verdict.moves} />
+                            <p className="text-[13.5px] text-muted-foreground">{v.spar.verdict.reply}</p>
+                        </div>
+                    ) : v.spar.verdict && (
                         <p className="text-[13.5px] font-semibold">
                             {v.spar.verdict.won ? '🏆 판정: 승리' : '💪 판정: 무승부'}
                             {v.spar.verdict.reply ? <span className="font-normal text-muted-foreground"> — {v.spar.verdict.reply}</span> : null}

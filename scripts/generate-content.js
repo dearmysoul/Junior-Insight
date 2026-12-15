@@ -13,7 +13,7 @@ import { writeFileSync, mkdirSync, readFileSync } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import Anthropic from '@anthropic-ai/sdk';
-import { pickPlan, planForSubject, kstDateStr } from './curriculum.js';
+import { pickPlan, planForSubject, applyItem, kstDateStr } from './curriculum.js';
 import { buildNews, fetchWeather } from './fetch-news.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -23,8 +23,23 @@ const LESSON_SCHEMA = {
     type: 'object',
     additionalProperties: false,
     properties: {
-        title_kor: { type: 'string', description: "훅 형식 제목 — '어? 왜?' 하게" },
-        summary_kor: { type: 'string', description: '지문 3단락(배경/사실/의미), \\n\\n 구분, 중상 난이도' },
+        title_kor: { type: 'string', description: "소재 이름이 반드시 들어간 제목. 예: '노아의 방주: 왜 배에 동물을 태웠을까?'" },
+        summary_kor: { type: 'string', description: '지문 5단락, \\n\\n 구분, 총 900~1200자' },
+        one_line: { type: 'string', description: '소재의 뜻을 한 문장으로 정리(40~80자). 몇 달 뒤에도 이것만은 기억해야 할 내용' },
+        recall_quiz: {
+            type: 'array',
+            description: '지문을 덮고 떠올리는 문제 정확히 3개. 순서대로 (1) 소재가 무엇인지 (2) 원인이나 과정 (3) 의미나 오늘날의 쓰임',
+            items: {
+                type: 'object', additionalProperties: false,
+                properties: {
+                    question: { type: 'string', description: '지문을 보지 않아도 이해되는 완결된 질문' },
+                    answer: { type: 'string', description: '정답(30자 이내). 지문에 근거가 분명해야 한다' },
+                    wrong: { type: 'array', items: { type: 'string' }, description: '헷갈릴 만하지만 분명히 틀린 보기 정확히 2개. 정답과 길이와 말투를 맞춘다' },
+                    why: { type: 'string', description: '정답인 이유 한 문장' },
+                },
+                required: ['question', 'answer', 'wrong', 'why'],
+            },
+        },
         keywords: { type: 'array', items: { type: 'string' } },
         hanja_terms: {
             type: 'array',
@@ -52,7 +67,7 @@ const LESSON_SCHEMA = {
             required: ['claim', 'options'],
         },
     },
-    required: ['title_kor', 'summary_kor', 'keywords', 'hanja_terms', 'check_question', 'argument'],
+    required: ['title_kor', 'summary_kor', 'one_line', 'recall_quiz', 'keywords', 'hanja_terms', 'check_question', 'argument'],
 };
 
 // ── 팩트체크 스키마 ──────────────────────────────────────────
@@ -77,13 +92,21 @@ const FACTCHECK_SCHEMA = {
    옛 동작(사소한 오류도 폴백)으로 되돌리려면 STRICT_FACTCHECK=true. */
 const STRICT_FACTCHECK = false;
 const MAX_FIX_PASSES = 1;
+const MIN_PASSAGE_CHARS = 900;   // 모델이 글자 수 지시보다 짧게 쓰는 경향이 있어 코드로 확인
 
 const GEN_SYSTEM = `너는 한국 중학교 2022 개정 교육과정 기반 학습 콘텐츠 작가다.
 규칙(위반 금지):
 1. 반드시 주어진 성취기준 단원 범위 안에서만 쓴다.
 2. 검증 가능한 사실만. 연도·수치·인명은 확실한 것만(불확실하면 쓰지 마라).
-3. 교과서 문체 금지. 읽기 싫어하는 중학생 남학생이 "어? 왜?" 하게 만드는
-   실화·사건·미스터리 형식. 지문은 3단락(배경→사실→의미), 각 100~180자, 총 400자 이상.
+3. 목표는 기본 상식이다. 주어진 [소재] 자체를 정면으로 설명하라. 소재와 관련된 희귀한
+   일화나 잡학으로 새지 마라. 이 소재를 처음 듣는 중학생이 읽고 나서 친구에게
+   "그게 뭐냐면" 하고 설명할 수 있어야 한다.
+   지문은 5단락, 단락마다 5~7문장(220자 이상), 총 1100자 안팎. 900자 미만은 실패다:
+   ① 이것이 무엇인지 한 문장으로 분명히 말하고 시작 ② 배경(언제, 어디서, 왜)
+   ③ 핵심 내용이나 과정 ④ 왜 중요한가 ⑤ 오늘날 뉴스나 대화에서 어떻게 쓰이는가.
+   읽기 싫어하는 학생이 읽으니 문장은 짧게, 장면이 그려지게 쓰고 교과서 문체는 피하라.
+   신화와 종교 이야기는 "성경에 따르면"처럼 출처를 밝혀 전승과 역사적 사실을 구분하고,
+   특정 종교를 권하거나 깎아내리지 마라.
 4. 난이도 '중상'. 한자어를 자연스럽게 쓰고, 그중 3~4개를 hanja_terms로 풀이(한자·훈음·뜻).
 5. check_question은 답을 묻지 말고 지문 근거로 생각하게 하라.
 6. argument는 '나의 주장' 미션용 질문이다. 지문 내용에 맞는, 정답이 하나로
@@ -95,10 +118,13 @@ const GEN_SYSTEM = `너는 한국 중학교 2022 개정 교육과정 기반 학�
      (예: '재해를 줄이려면 예측과 대응 중 무엇이 더 중요할까?' → 예측/대응/둘 다 중요)
    · 해석·공감형(문학): 인물·화자에 대한 해석/입장 질문 + 선택지
    어떤 형태든 아이가 지문 근거로 자기 입장을 고르고 이유를 댈 수 있어야 한다
-   (단순 사실 확인 질문 금지).`;
+   (단순 사실 확인 질문 금지).
+7. recall_quiz와 one_line은 지문의 핵심만 다룬다. 연도나 숫자를 외우게 하는 문제는 피하라.`;
 
 const FACT_SYSTEM = `너는 교육 콘텐츠 팩트체커다. 주어진 지문에서
-(1) 사실 오류(연도·수치·인명·인과), (2) 한자어의 한자·훈음 오류를 검사한다.
+(1) 사실 오류(연도·수치·인명·인과), (2) 한자어의 한자·훈음 오류,
+(3) 떠올리기 문제의 정답이 틀렸거나 오답 보기도 맞는 말이 되는 오류를 검사한다.
+(3)은 사실 오류로 취급한다. 신화·종교·문학은 원전의 내용과 맞는지를 본다.
 확실히 검증되는 앵커 사실을 anchor에, 발견한 문제를 issues에 나열한다.
 - ok: 사실 오류가 하나도 없으면 true, 하나라도 있으면 false.
 - severe: 아이가 그 문장 때문에 명백히 틀린 사실을 배울 정도의 핵심 오류일 때만 true.
@@ -123,13 +149,15 @@ const addUsage = (metrics, msg) => {
 async function runFactcheck(client, d, metrics) {
     const fc = await client.messages.create({
         model: 'claude-opus-4-8',
-        max_tokens: 1024,
+        max_tokens: 2048,
         output_config: { format: { type: 'json_schema', schema: FACTCHECK_SCHEMA } },
         system: FACT_SYSTEM,
         messages: [{
             role: 'user',
             content: `[제목] ${d.title_kor}
 [지문] ${d.summary_kor}
+[한 줄 정리] ${d.one_line}
+[떠올리기 문제] ${JSON.stringify(d.recall_quiz)}
 [한자어] ${JSON.stringify(d.hanja_terms)}`,
         }],
     });
@@ -141,12 +169,12 @@ async function runFactcheck(client, d, metrics) {
 async function correctLesson(client, d, issues, plan, metrics) {
     const res = await client.messages.create({
         model: 'claude-opus-4-8',
-        max_tokens: 2048,
+        max_tokens: 8000,
         output_config: { format: { type: 'json_schema', schema: LESSON_SCHEMA } },
         system: GEN_SYSTEM,
         messages: [{
             role: 'user',
-            content: `아래 지문에서 팩트체커가 지적한 문제만 정확히 고쳐 다시 써라.
+            content: `아래 지문에서 검토자가 지적한 문제만 정확히 고쳐 다시 써라.
 지적되지 않은 부분·구성·형식·난이도는 그대로 유지한다.
 확실하지 않은 사실은 단정하지 말고 안전한 표현으로 바꾼다.
 
@@ -155,9 +183,11 @@ async function correctLesson(client, d, issues, plan, metrics) {
 
 [원본 제목] ${d.title_kor}
 [원본 지문] ${d.summary_kor}
+[원본 한 줄 정리] ${d.one_line}
+[원본 떠올리기 문제] ${JSON.stringify(d.recall_quiz)}
 [원본 한자어] ${JSON.stringify(d.hanja_terms)}
 
-[팩트체커 지적]
+[검토자 지적]
 ${(issues || []).map((s, i) => `${i + 1}. ${s}`).join('\n')}`,
         }],
     });
@@ -183,18 +213,19 @@ export async function generateLesson(plan, today, metrics = {}, pastForSubject =
     // 1) 생성
     const gen = await client.messages.create({
         model: 'claude-opus-4-8',
-        max_tokens: 2048,
+        max_tokens: 8000,
         output_config: { format: { type: 'json_schema', schema: LESSON_SCHEMA } },
         system: GEN_SYSTEM,
         messages: [{
             role: 'user',
             content: `[교과] ${plan.subject}
 [주제] ${plan.unit.code} · ${plan.unit.statement}
-[소재] ${plan.topic || '자유(아이 관심)'}
-${avoid ? `\n[이미 다룬 지문 — 소재·사건·인물·제목이 겹치면 절대 안 됨]\n${avoid}\n반드시 위 목록 어느 것과도 겹치지 않는 새로운 지문을 써라.\n` : ''}${plan.generalKnowledge
-    ? '※ 일반상식: 학교 교과가 아니라 청소년이 알아두면 좋은 흥미로운 교양(예술·금융 등)이다. 반드시 실존하는 검증 가능한 사실(실제 명화·예술가·금융 개념·경제 상식 등)만 다뤄라. "어? 그렇구나!" 하게 3단락(배경→사실→의미)으로 쓰고, hanja_terms는 지문 속 한자어로 풀이하라.'
-    : plan.literaryOriginal
-        ? '※ 문학: 실제 작품(시·소설) 인용 절대 금지. 저작권 문제 없는 AI 창작 짧은 지문(시 또는 이야기, 300~400자)을 직접 지어라. hanja_terms는 지문 속 한자어로.'
+[소재] ${plan.topic}
+[꼭 담을 내용] ${plan.points}
+${avoid ? `\n[이미 다룬 지문]\n${avoid}\n같은 소재가 목록에 있으면 복습이다. 핵심은 그대로 두고 예시와 질문을 새롭게 하라.\n` : ''}${plan.generalKnowledge
+    ? '※ 일반상식: 어른들이 당연히 안다고 여기는 기본 교양이다. 이 소재의 가장 널리 알려진 내용을 빠짐없이 다뤄라.'
+    : plan.classicWork
+        ? '※ 문학: 작가와 시대, 주요 인물, 줄거리(결말 포함), 주제를 알려 준다. 원문 문장을 길게 옮기지 말고 네 말로 풀어 써라.'
         : '위 성취기준에 맞는 지문 1편을 규칙대로 써라.'}`,
         }],
     });
@@ -202,11 +233,20 @@ ${avoid ? `\n[이미 다룬 지문 — 소재·사건·인물·제목이 겹치�
     let d = parse(gen);
     if (!d.title_kor || !d.summary_kor) { metrics.factcheck = 'gen_fail'; return null; }
 
+    // 짧으면 팩트체크 전에 1회 늘려 쓴다. 더 길어졌을 때만 채택.
+    if (d.summary_kor.length < MIN_PASSAGE_CHARS) {
+        console.warn(`📏 지문 ${d.summary_kor.length}자 → 늘려 쓰기`);
+        const longer = await correctLesson(client, d, [
+            `지문이 ${d.summary_kor.length}자로 너무 짧다. 5단락을 유지하면서 단락마다 이해를 돕는 구체적인 설명, 장면, 예시를 2~3문장씩 보태 총 1100자 안팎으로 늘려라. 같은 말을 반복하지 마라.`,
+        ], plan, metrics);
+        if (longer.summary_kor.length > d.summary_kor.length) d = longer;
+    }
+    metrics.chars = d.summary_kor.length;
+
     // 2) 팩트체크 (사실 + 한자)
     let v = await runFactcheck(client, d, metrics);
 
-    // 문학(창작 지문)은 검증할 '사실'이 없으므로 사실 판정은 통과, 한자만 본다.
-    const factBad = (fc) => !plan.literaryOriginal && fc.ok === false;
+    const factBad = (fc) => fc.ok === false;
     const factSevere = (fc) => STRICT_FACTCHECK ? factBad(fc) : (factBad(fc) && fc.severe === true);
     const hanjaBad = (fc) => fc.hanja_ok === false;
 
@@ -250,6 +290,8 @@ ${avoid ? `\n[이미 다룬 지문 — 소재·사건·인물·제목이 겹치�
         country: 'KR',
         category: plan.topicCategory || 'Society',
         summary_kor: d.summary_kor,
+        one_line: d.one_line || '',
+        recall_quiz: clampArr(d.recall_quiz, 3).filter((q) => q && q.question && q.answer && q.wrong?.length),
         keywords: clampArr(d.keywords, 6),
         hanja_terms: clampArr(d.hanja_terms, 5),
         check_question: d.check_question || '',
@@ -367,7 +409,8 @@ async function main() {
 
     if (plan.mode === 'lesson') {
         // 소재를 과거에 가장 덜 쓴 것으로 재선택(결정적 회전이 만드는 반복 차단)
-        if (plan.topicPool?.length) plan.topic = pickFreshTopic(plan.subject, plan.topicPool, ledger, plan.topic);
+        const topic = pickFreshTopic(plan.subject, plan.items.map((i) => i.topic), ledger, plan.topic);
+        applyItem(plan, plan.items.find((i) => i.topic === topic));
         const pastForSubject = ledger.filter((e) => e.subject === plan.subject);
         const lesson = await generateLesson(plan, today, metrics, pastForSubject);
         if (lesson) {
@@ -403,6 +446,7 @@ async function main() {
         factcheck: metrics.factcheck || (plan.mode === 'lesson' ? 'unknown' : 'news_only'),
         fell_back_to_news: plan.mode === 'lesson' && articles[0]?.type !== 'lesson',
         model: metrics.model || null,
+        chars: metrics.chars || null,
         ...(metrics.newsModel ? { news_model: metrics.newsModel } : {}),
         tokens: { input: metrics.tokensIn || 0, output: metrics.tokensOut || 0, total: tokensTotal },
         ...(metrics.issues && metrics.issues.length ? { factcheck_issues: metrics.issues } : {}),
