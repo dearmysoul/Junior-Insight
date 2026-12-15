@@ -199,7 +199,7 @@ ${avoid ? `\n[이미 다룬 지문 — 소재·사건·인물·제목이 겹치�
         }],
     });
     addUsage(metrics, gen);
-    const d = parse(gen);
+    let d = parse(gen);
     if (!d.title_kor || !d.summary_kor) { metrics.factcheck = 'gen_fail'; return null; }
 
     // 2) 팩트체크 (사실 + 한자)
