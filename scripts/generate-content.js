@@ -92,6 +92,7 @@ const FACTCHECK_SCHEMA = {
    옛 동작(사소한 오류도 폴백)으로 되돌리려면 STRICT_FACTCHECK=true. */
 const STRICT_FACTCHECK = false;
 const MAX_FIX_PASSES = 1;
+const MIN_PASSAGE_CHARS = 900;   // 모델이 글자 수 지시보다 짧게 쓰는 경향이 있어 코드로 확인
 
 const GEN_SYSTEM = `너는 한국 중학교 2022 개정 교육과정 기반 학습 콘텐츠 작가다.
 규칙(위반 금지):
@@ -100,7 +101,7 @@ const GEN_SYSTEM = `너는 한국 중학교 2022 개정 교육과정 기반 학�
 3. 목표는 기본 상식이다. 주어진 [소재] 자체를 정면으로 설명하라. 소재와 관련된 희귀한
    일화나 잡학으로 새지 마라. 이 소재를 처음 듣는 중학생이 읽고 나서 친구에게
    "그게 뭐냐면" 하고 설명할 수 있어야 한다.
-   지문은 5단락, 각 180~250자, 총 900~1200자:
+   지문은 5단락, 단락마다 5~7문장(220자 이상), 총 1100자 안팎. 900자 미만은 실패다:
    ① 이것이 무엇인지 한 문장으로 분명히 말하고 시작 ② 배경(언제, 어디서, 왜)
    ③ 핵심 내용이나 과정 ④ 왜 중요한가 ⑤ 오늘날 뉴스나 대화에서 어떻게 쓰이는가.
    읽기 싫어하는 학생이 읽으니 문장은 짧게, 장면이 그려지게 쓰고 교과서 문체는 피하라.
@@ -173,7 +174,7 @@ async function correctLesson(client, d, issues, plan, metrics) {
         system: GEN_SYSTEM,
         messages: [{
             role: 'user',
-            content: `아래 지문에서 팩트체커가 지적한 문제만 정확히 고쳐 다시 써라.
+            content: `아래 지문에서 검토자가 지적한 문제만 정확히 고쳐 다시 써라.
 지적되지 않은 부분·구성·형식·난이도는 그대로 유지한다.
 확실하지 않은 사실은 단정하지 말고 안전한 표현으로 바꾼다.
 
@@ -186,7 +187,7 @@ async function correctLesson(client, d, issues, plan, metrics) {
 [원본 떠올리기 문제] ${JSON.stringify(d.recall_quiz)}
 [원본 한자어] ${JSON.stringify(d.hanja_terms)}
 
-[팩트체커 지적]
+[검토자 지적]
 ${(issues || []).map((s, i) => `${i + 1}. ${s}`).join('\n')}`,
         }],
     });
@@ -229,8 +230,18 @@ ${avoid ? `\n[이미 다룬 지문]\n${avoid}\n같은 소재가 목록에 있으
         }],
     });
     addUsage(metrics, gen);
-    const d = parse(gen);
+    let d = parse(gen);
     if (!d.title_kor || !d.summary_kor) { metrics.factcheck = 'gen_fail'; return null; }
+
+    // 짧으면 팩트체크 전에 1회 늘려 쓴다. 더 길어졌을 때만 채택.
+    if (d.summary_kor.length < MIN_PASSAGE_CHARS) {
+        console.warn(`📏 지문 ${d.summary_kor.length}자 → 늘려 쓰기`);
+        const longer = await correctLesson(client, d, [
+            `지문이 ${d.summary_kor.length}자로 너무 짧다. 5단락을 유지하면서 단락마다 이해를 돕는 구체적인 설명, 장면, 예시를 2~3문장씩 보태 총 1100자 안팎으로 늘려라. 같은 말을 반복하지 마라.`,
+        ], plan, metrics);
+        if (longer.summary_kor.length > d.summary_kor.length) d = longer;
+    }
+    metrics.chars = d.summary_kor.length;
 
     // 2) 팩트체크 (사실 + 한자)
     let v = await runFactcheck(client, d, metrics);
@@ -435,6 +446,7 @@ async function main() {
         factcheck: metrics.factcheck || (plan.mode === 'lesson' ? 'unknown' : 'news_only'),
         fell_back_to_news: plan.mode === 'lesson' && articles[0]?.type !== 'lesson',
         model: metrics.model || null,
+        chars: metrics.chars || null,
         ...(metrics.newsModel ? { news_model: metrics.newsModel } : {}),
         tokens: { input: metrics.tokensIn || 0, output: metrics.tokensOut || 0, total: tokensTotal },
         ...(metrics.issues && metrics.issues.length ? { factcheck_issues: metrics.issues } : {}),
