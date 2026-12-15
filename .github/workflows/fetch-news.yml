@@ -2,8 +2,9 @@ name: Daily Content Generate
 
 on:
   schedule:
-    # 매일 오전 7시 (KST) = UTC 22:00 (전날)
-    - cron: '0 22 * * *'
+    # 매일 03:17 (KST) = UTC 18:17 (전날). GitHub 예약 실행은 몇 시간씩 늦어지므로
+    # 등교 전에 올라오도록 새벽으로 당기고, 예약이 몰리는 정각을 피한다.
+    - cron: '17 18 * * *'
   workflow_dispatch: # 수동 실행 버튼 + 교과 강제 옵션
     inputs:
       subject:
@@ -87,5 +88,5 @@ jobs:
           git add public/news.json
           git add public/lesson-history.json 2>/dev/null || true   # 중복 방지 원장(없을 수 있음)
           git add backups/ji-backup.json.enc 2>/dev/null || true   # 암호화 데이터 백업(없을 수 있음)
-          git diff --cached --quiet || git commit -m "chore: 콘텐츠 자동 생성 $(date +'%Y-%m-%d')"
+          git diff --cached --quiet || git commit -m "chore: 콘텐츠 자동 생성 $(TZ=Asia/Seoul date +'%Y-%m-%d')"
           git push

@@ -169,8 +169,8 @@ function extractDescription(descHtml) {
 }
 
 /**
- * news.json 우선 로드 → 오늘 날짜와 일치하면 바로 반환
- * 없거나 날짜 불일치 시 RSS fallback
+ * news.json 로드. 오늘(KST) 콘텐츠면 staleDate는 null,
+ * 지난 콘텐츠면 staleDate에 그 날짜를 담아 반환한다(RSS까지 실패했을 때의 대체용).
  */
 async function fetchNewsJson() {
     try {
@@ -178,8 +178,7 @@ async function fetchNewsJson() {
         if (!res.ok) return null;
         const data = await res.json();
         const today = kstDateStr();
-        // 오늘 날짜 기사이면 사용, 아니면 RSS fallback
-        if (data?.date === today && Array.isArray(data.articles) && data.articles.length > 0) {
+        if (data?.date && Array.isArray(data.articles) && data.articles.length > 0) {
             // 날씨는 학습 카드에서 제외 — 상단 배너로만 (구버전 news.json 안전 필터 포함).
             // 단, 교과 지문(type:'lesson')은 제목에 '태풍·장마' 등 날씨 단어가 들어가도
             // 절대 걸러내지 않는다(교과 콘텐츠는 날씨 기사가 아님).
@@ -207,16 +206,18 @@ async function fetchNewsJson() {
                     keywords: a.keywords || [],
                     difficulty: a.difficulty || 1,
                     url: a.url,
-                    date: a.date || today,
+                    date: a.date || data.date,
                     importance: a.importance || Math.max(60, 100 - idx * 5),
                     // 쟁점(argument)이 있으면 그 입장 선택지를, 없으면 교과=중립/뉴스=찬반
                     opinionOptions: (a.argument?.options?.length
                         ? a.argument.options
                         : ((a.type || 'news') === 'lesson' ? makeLessonOptions() : makeOpinionOptions())),
                 }));
-            // 상단 날씨 배너: 최상위 weather 필드 우선, 없으면 null
-            const weather = data.weather && data.weather.summary ? data.weather : null;
-            return { articles, weather };
+            if (articles.length === 0) return null;
+            const staleDate = data.date === today ? null : data.date;
+            // 상단 날씨 배너: 최상위 weather 필드 우선, 없으면 null. 지난 날씨는 보여 주지 않는다.
+            const weather = !staleDate && data.weather?.summary ? data.weather : null;
+            return { articles, weather, staleDate };
         }
         return null;
     } catch {
@@ -235,7 +236,8 @@ async function fetchGoogleNews() {
     let res, lastErr;
     for (const rssUrl of proxies) {
         try {
-            res = await fetch(rssUrl);
+            // 응답 없는 프록시에 걸려 무한로딩되지 않도록 5초 제한
+            res = await fetch(rssUrl, { signal: AbortSignal.timeout(5000) });
             if (res.ok) break;
         } catch (e) { lastErr = e; }
     }
@@ -278,6 +280,8 @@ async function fetchGoogleNews() {
         });
     });
 
+    // 프록시가 200으로 오류 페이지를 주는 경우도 실패로 처리
+    if (articles.length === 0) throw new Error('RSS returned no articles');
     return { articles, weather };
 }
 
@@ -557,6 +561,7 @@ export default function App() {
     const [weather, setWeather] = useState(null);   // 상단 날씨 배너 (학습 아님)
     const [newsLoading, setNewsLoading] = useState(true);
     const [newsError, setNewsError] = useState(null);
+    const [staleDate, setStaleDate] = useState(null);   // 지난 콘텐츠로 대체 중이면 그 날짜
 
     useEffect(() => {
         let cancelled = false;
@@ -575,19 +580,26 @@ export default function App() {
 
         // ① news.json 우선 시도 (Cowork가 매일 생성 — summary_kor 포함)
         // ② news.json 날짜 불일치 시에만 RSS proxy fallback
+        // ③ RSS도 실패하면 지난 news.json을 그대로 보여 준다(에러 화면 방지)
         // ※ news.json 성공 시 RSS를 시도하지 않아 캐시 오염 방지
         const loadNews = async () => {
             const fromJsonResult = await fetchNewsJson();
-            if (fromJsonResult) return { ...fromJsonResult, fromJson: true };
-            const rssResult = await fetchGoogleNews();
-            return { ...rssResult, fromJson: false };
+            if (fromJsonResult && !fromJsonResult.staleDate) return { ...fromJsonResult, fromJson: true };
+            try {
+                return { ...(await fetchGoogleNews()), fromJson: false };
+            } catch (err) {
+                // fromJson: false → 지난 콘텐츠는 캐시하지 않아 새로고침하면 오늘 것을 다시 찾는다
+                if (fromJsonResult) return { ...fromJsonResult, fromJson: false };
+                throw err;
+            }
         };
 
         loadNews()
-            .then(({ articles, weather: w, fromJson }) => {
+            .then(({ articles, weather: w, fromJson, staleDate: stale }) => {
                 if (!cancelled) {
                     setNews(articles);
                     setWeather(w || null);
+                    setStaleDate(stale || null);
                     setNewsError(null);
                     // news.json 출처인 경우에만 캐시 저장 (RSS는 summary_kor 없어 저장 제외)
                     if (fromJson && now >= todaySix) {
@@ -930,6 +942,7 @@ export default function App() {
                         weather={weather}
                         loading={newsLoading}
                         error={newsError}
+                        staleDate={staleDate}
                         entries={entries}
                         onMission={startMission}
                     />
@@ -967,13 +980,14 @@ export default function App() {
 /* ============================================
    NEWS FEED
    ============================================ */
-function NewsFeed({ news, weather, loading, error, entries, onMission }) {
+function NewsFeed({ news, weather, loading, error, staleDate, entries, onMission }) {
     const today = kstDateStr();
     const todayKr = new Date().toLocaleDateString('ko-KR');
     // 오늘 완료한 모든 entries
     const todayEntries = entries.filter(e => e.date === todayKr);
     // 카드 완료 표시: 오늘 날짜 + newsId 매칭
-    const doneIds = new Set(todayEntries.map(e => e.newsId));
+    // 지난 콘텐츠를 보여 줄 때는 날짜와 무관하게 이미 한 미션이면 완료로 표시
+    const doneIds = new Set((staleDate ? entries : todayEntries).map(e => e.newsId));
     // 배너 완료 여부: 오늘 완료한 항목이 1개라도 있으면 true
     const isTodayDone = todayEntries.length > 0;
 
@@ -981,7 +995,7 @@ function NewsFeed({ news, weather, loading, error, entries, onMission }) {
     const lessons = news.filter(n => n.type === 'lesson');
     const newsItems = news.filter(n => n.type !== 'lesson');
     const lesson = lessons.find(n => n.subject) || lessons[0] || null;
-    const weekdayKor = ['일', '월', '화', '수', '목', '금', '토'][new Date().getDay()];
+    const weekdayKor = ['일', '월', '화', '수', '목', '금', '토'][(staleDate ? new Date(`${staleDate}T00:00:00`) : new Date()).getDay()];
 
     // 둘 다 있을 때만 토글 노출. 한쪽만 있으면 그쪽으로 고정.
     const [track, setTrack] = useState('lesson');   // 'lesson' | 'news'
@@ -990,7 +1004,8 @@ function NewsFeed({ news, weather, loading, error, entries, onMission }) {
         : track;
     const showToggle = lessons.length > 0 && newsItems.length > 0;
     const shown = effectiveTrack === 'lesson' ? lessons : newsItems;
-    const heroTitle = effectiveTrack === 'lesson' ? '오늘의 학습' : '오늘의 뉴스';
+    const heroTitle = `${staleDate ? '지난' : '오늘의'} ${effectiveTrack === 'lesson' ? '학습' : '뉴스'}`;
+    const [, staleMonth, staleDay] = (staleDate || '').split('-').map(Number);
 
     return (
         <div className="animate-fade-in space-y-4">
@@ -1060,6 +1075,13 @@ function NewsFeed({ news, weather, loading, error, entries, onMission }) {
                 <div className="bg-destructive/10 border border-destructive/30 text-destructive p-4 rounded-lg text-[15px]">
                     뉴스를 불러오지 못했습니다: {error}
                 </div>
+            )}
+
+            {/* 오늘 콘텐츠가 아직 없어 지난 콘텐츠로 대체 중 */}
+            {staleDate && (
+                <p className="bg-accent/40 border border-border text-foreground px-4 py-3 rounded-lg text-[15px]" role="status">
+                    오늘 지문은 아직 준비 중이야. 그동안 {staleMonth}월 {staleDay}일 지문을 읽어 봐.
+                </p>
             )}
 
             {/* Cards */}
