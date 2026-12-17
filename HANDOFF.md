@@ -67,6 +67,7 @@ docs/
   supabase-coach-migration.sql  # DB 컬럼 추가 SQL
 .github/workflows/fetch-news.yml # 매일 콘텐츠 자동 생성
 public/news.json    # 오늘의 콘텐츠 (앱이 읽음)
+public/archive/     # 지난 지문 (날짜별 + index.json). 앱의 '놓친 지문'이 읽음. 생성기가 매일 추가
 HANDOFF.md          # ← 이 문서
 ```
 

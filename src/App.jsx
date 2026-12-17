@@ -36,7 +36,7 @@ const coachFetch = (body, ms) => timedPost('/api/coach', body, ms);
    앱 버전 — 코드 변경 시 이 숫자만 올리면
    브라우저 캐시가 자동으로 무효화됩니다
    ────────────────────────────────────────────── */
-const APP_VERSION = '39';
+const APP_VERSION = '40';
 const CACHE_KEY = `ji_news_cache_v${APP_VERSION}`;
 
 /** KST(Asia/Seoul) 기준 오늘 날짜 YYYY-MM-DD.
@@ -168,6 +168,62 @@ function extractDescription(descHtml) {
     return text.length > 10 ? text : null;
 }
 
+/** 생성기 JSON({date, articles}) → 앱 내부 필드. 오늘 지문과 보관된 지난 지문이 함께 쓴다. */
+function normalizeArticles(data) {
+    // 날씨는 학습 카드에서 제외 — 상단 배너로만 (구버전 news.json 안전 필터 포함).
+    // 단, 교과 지문(type:'lesson')은 제목에 '태풍·장마' 등 날씨 단어가 들어가도
+    // 절대 걸러내지 않는다(교과 콘텐츠는 날씨 기사가 아님).
+    return data.articles
+        .filter(a => a.type === 'lesson' || !isWeather(a.title_kor || a.title))
+        .map((a, idx) => ({
+            // ChatGPT 필드 → 앱 내부 필드 정규화
+            id: a.id || a.url || `${a.title}_${a.date}`,
+            title: a.title_kor || a.title,           // 한국어 제목 우선
+            title_orig: a.title,                      // 원문 제목 보존
+            source: a.source,
+            country: a.country || '',
+            category: normalizeCategory(a.category),
+            // 교과 학습 필드 (있으면 렌더, 없으면 무시 — 뉴스와 하위 호환)
+            type: a.type || 'news',            // "lesson" | "news"
+            subject: a.subject || null,        // "국어 · 비문학" 등
+            unit: a.unit || null,              // 성취 단원
+            hanjaTerms: a.hanja_terms || [],   // [{word,hanja,gloss}]
+            checkQuestion: a.check_question || null, // 코치 되물음 시드
+            oneLine: a.one_line || null,       // 이것만은 기억할 한 문장
+            recallQuiz: a.recall_quiz || [],   // 지문 덮고 떠올리기 [{question,answer,wrong,why}]
+            argument: (a.argument && a.argument.claim && a.argument.options?.length)
+                ? { claim: a.argument.claim, options: a.argument.options }
+                : null, // "나의 주장" 쟁점(있으면 lesson)
+            detail: a.summary_kor || a.detail || a.title, // ChatGPT 요약 우선
+            summary_kor: a.summary_kor || null,
+            keywords: a.keywords || [],
+            difficulty: a.difficulty || 1,
+            url: a.url,
+            date: a.date || data.date,
+            importance: a.importance || Math.max(60, 100 - idx * 5),
+            // 쟁점(argument)이 있으면 그 입장 선택지를, 없으면 교과=중립/뉴스=찬반
+            opinionOptions: (a.argument?.options?.length
+                ? a.argument.options
+                : ((a.type || 'news') === 'lesson' ? makeLessonOptions() : makeOpinionOptions())),
+        }));
+}
+
+/** 보관된 지문 목록 [{date,id,subject,title}] 최신순. 없거나 실패하면 빈 배열. */
+async function fetchArchiveIndex() {
+    try {
+        const res = await fetch(`${import.meta.env.BASE_URL}archive/index.json?t=${Date.now()}`);
+        const data = res.ok ? await res.json() : null;
+        return Array.isArray(data?.items) ? data.items : [];
+    } catch { return []; }
+}
+/** 보관된 지문 1편. 실패하면 null. */
+async function fetchArchived(item) {
+    try {
+        const res = await fetch(`${import.meta.env.BASE_URL}archive/${item.date}.json`);
+        return res.ok ? normalizeArticles(await res.json()).find((a) => a.id === item.id) || null : null;
+    } catch { return null; }
+}
+
 /**
  * news.json 로드. 오늘(KST) 콘텐츠면 staleDate는 null,
  * 지난 콘텐츠면 staleDate에 그 날짜를 담아 반환한다(RSS까지 실패했을 때의 대체용).
@@ -179,42 +235,7 @@ async function fetchNewsJson() {
         const data = await res.json();
         const today = kstDateStr();
         if (data?.date && Array.isArray(data.articles) && data.articles.length > 0) {
-            // 날씨는 학습 카드에서 제외 — 상단 배너로만 (구버전 news.json 안전 필터 포함).
-            // 단, 교과 지문(type:'lesson')은 제목에 '태풍·장마' 등 날씨 단어가 들어가도
-            // 절대 걸러내지 않는다(교과 콘텐츠는 날씨 기사가 아님).
-            const articles = data.articles
-                .filter(a => a.type === 'lesson' || !isWeather(a.title_kor || a.title))
-                .map((a, idx) => ({
-                    // ChatGPT 필드 → 앱 내부 필드 정규화
-                    id: a.id || a.url || `${a.title}_${a.date}`,
-                    title: a.title_kor || a.title,           // 한국어 제목 우선
-                    title_orig: a.title,                      // 원문 제목 보존
-                    source: a.source,
-                    country: a.country || '',
-                    category: normalizeCategory(a.category),
-                    // 교과 학습 필드 (있으면 렌더, 없으면 무시 — 뉴스와 하위 호환)
-                    type: a.type || 'news',            // "lesson" | "news"
-                    subject: a.subject || null,        // "국어 · 비문학" 등
-                    unit: a.unit || null,              // 성취 단원
-                    hanjaTerms: a.hanja_terms || [],   // [{word,hanja,gloss}]
-                    checkQuestion: a.check_question || null, // 코치 되물음 시드
-                    oneLine: a.one_line || null,       // 이것만은 기억할 한 문장
-                    recallQuiz: a.recall_quiz || [],   // 지문 덮고 떠올리기 [{question,answer,wrong,why}]
-                    argument: (a.argument && a.argument.claim && a.argument.options?.length)
-                        ? { claim: a.argument.claim, options: a.argument.options }
-                        : null, // "나의 주장" 쟁점(있으면 lesson)
-                    detail: a.summary_kor || a.detail || a.title, // ChatGPT 요약 우선
-                    summary_kor: a.summary_kor || null,
-                    keywords: a.keywords || [],
-                    difficulty: a.difficulty || 1,
-                    url: a.url,
-                    date: a.date || data.date,
-                    importance: a.importance || Math.max(60, 100 - idx * 5),
-                    // 쟁점(argument)이 있으면 그 입장 선택지를, 없으면 교과=중립/뉴스=찬반
-                    opinionOptions: (a.argument?.options?.length
-                        ? a.argument.options
-                        : ((a.type || 'news') === 'lesson' ? makeLessonOptions() : makeOpinionOptions())),
-                }));
+            const articles = normalizeArticles(data);
             if (articles.length === 0) return null;
             const staleDate = data.date === today ? null : data.date;
             // 상단 날씨 배너: 최상위 weather 필드 우선, 없으면 null. 지난 날씨는 보여 주지 않는다.
@@ -618,6 +639,9 @@ export default function App() {
         return () => { cancelled = true; };
     }, []);
 
+    const [archive, setArchive] = useState([]);   // 지난 지문 목록
+    useEffect(() => { fetchArchiveIndex().then(setArchive); }, []);
+
     const [entries, setEntries] = useState([]);
     const [stats, setStats] = useState({ streak: 0, total: 0, xp: 0, level: 1, lastDate: '' });
     const [dbLoading, setDbLoading] = useState(true);
@@ -964,6 +988,7 @@ export default function App() {
                         error={newsError}
                         staleDate={staleDate}
                         entries={entries}
+                        archive={dbLoading ? [] : archive}
                         onMission={startMission}
                         onReviewed={addRecallXp}
                     />
@@ -1003,7 +1028,7 @@ export default function App() {
 /* ============================================
    NEWS FEED
    ============================================ */
-function NewsFeed({ news, weather, loading, error, staleDate, entries, onMission, onReviewed }) {
+function NewsFeed({ news, weather, loading, error, staleDate, entries, archive, onMission, onReviewed }) {
     const today = kstDateStr();
     const todayKr = new Date().toLocaleDateString('ko-KR');
     // 오늘 완료한 모든 entries
@@ -1011,8 +1036,10 @@ function NewsFeed({ news, weather, loading, error, staleDate, entries, onMission
     // 카드 완료 표시: 오늘 날짜 + newsId 매칭
     // 지난 콘텐츠를 보여 줄 때는 날짜와 무관하게 이미 한 미션이면 완료로 표시
     const doneIds = new Set((staleDate ? entries : todayEntries).map(e => e.newsId));
-    // 배너 완료 여부: 오늘 완료한 항목이 1개라도 있으면 true
-    const isTodayDone = todayEntries.length > 0;
+    // 지금 화면에 없는 지난 지문
+    const past = archive.filter(a => !news.some(n => n.id === a.id));
+    // 배너 완료 여부: 오늘 완료한 항목이 1개라도 있으면 true (놓친 지문을 뒤늦게 한 것은 제외)
+    const isTodayDone = todayEntries.some(e => !past.some(a => a.id === e.newsId));
 
     // 트랙 분리 — 오늘의 지문(교과/일반상식) vs 뉴스
     const lessons = news.filter(n => n.type === 'lesson');
@@ -1154,7 +1181,62 @@ function NewsFeed({ news, weather, loading, error, staleDate, entries, onMission
             })}
             </div>
             )}
+
+            {!loading && <MissedLessons past={past} entries={entries} onMission={onMission} />}
         </div>
+    );
+}
+
+/** 피드 하단: 아직 하지 않은 지난 지문. 고르면 오늘 지문과 똑같이 읽기·떠올리기·미션을 한다. */
+function MissedLessons({ past, entries, onMission }) {
+    const [count, setCount] = useState(5);
+    const [opening, setOpening] = useState(null);   // 불러오는 중인 지문 id
+    const [failed, setFailed] = useState(false);
+    const missed = useMemo(() => {
+        const done = new Set(entries.map(e => e.newsId));
+        return past.filter(a => !done.has(a.id));
+    }, [past, entries]);
+    if (missed.length === 0) return null;
+
+    const open = async (item) => {
+        setOpening(item.id);
+        setFailed(false);
+        const article = await fetchArchived(item);
+        setOpening(null);
+        if (article) onMission(article);
+        else setFailed(true);
+    };
+    return (
+        <section className="pt-4" aria-labelledby="missed-title">
+            <h2 id="missed-title" className="text-[18px] font-extrabold tracking-tight text-foreground mb-3">놓친 지문</h2>
+            {failed && (
+                <p className="bg-destructive/10 border border-destructive/30 text-destructive p-3 rounded-lg text-[15px] mb-3" role="alert">
+                    지문을 불러오지 못했어. 잠시 후 다시 눌러 줘.
+                </p>
+            )}
+            <ul className="bg-card border border-border rounded-lg divide-y divide-border">
+                {missed.slice(0, count).map((a) => {
+                    const [, m, d] = a.date.split('-').map(Number);
+                    return (
+                        <li key={a.id}>
+                            <button type="button" onClick={() => open(a)} disabled={opening !== null}
+                                className="w-full text-left px-4 py-3 min-h-[48px] cursor-pointer hover:bg-accent/30 transition-colors duration-200 disabled:opacity-60">
+                                <span className="block text-[13px] text-muted-foreground tabular-nums">
+                                    {m}월 {d}일{a.subject ? ` · ${a.subject}` : ''}{opening === a.id ? ' · 여는 중' : ''}
+                                </span>
+                                <span className="block text-[16px] font-bold text-card-foreground leading-snug">{a.title}</span>
+                            </button>
+                        </li>
+                    );
+                })}
+            </ul>
+            {missed.length > count && (
+                <button type="button" onClick={() => setCount(count + 10)}
+                    className="mt-3 w-full sm:w-auto px-4 py-2.5 rounded-lg border border-border bg-card font-bold text-[15px] text-foreground hover:border-primary/40 cursor-pointer min-h-[44px]">
+                    더 보기
+                </button>
+            )}
+        </section>
     );
 }
 
