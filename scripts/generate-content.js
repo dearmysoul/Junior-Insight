@@ -10,6 +10,7 @@
  */
 
 import { writeFileSync, mkdirSync, readFileSync } from 'fs';
+import { archivePayload, rebuildIndex } from './archive.js';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import Anthropic from '@anthropic-ai/sdk';
@@ -454,6 +455,13 @@ async function main() {
 
     const outPath = join(__dirname, '..', 'public', 'news.json');
     mkdirSync(dirname(outPath), { recursive: true });
+    // 덮어쓰기 전에 이전 지문을 보관(그사이 손으로 고친 내용까지 남는다), 이어서 오늘 것도 보관.
+    // 보관에 실패해도 오늘 콘텐츠는 나가야 한다.
+    try {
+        try { archivePayload(JSON.parse(readFileSync(outPath, 'utf-8'))); } catch { /* 이전 파일 없음 */ }
+        archivePayload(payload);
+        console.log(`🗂️ 지난 지문 보관함 — ${rebuildIndex()}편`);
+    } catch (e) { console.warn('⚠️ 지문 보관 실패:', e && e.message); }
     writeFileSync(outPath, JSON.stringify(payload, null, 2), 'utf-8');
     console.log(`✅ news.json 저장 — ${articles.length}개 (${articles[0]?.type})${weather ? ` + 날씨 배너` : ''}`);
     console.log(`📊 모니터링 — 팩트체크:${payload.generation.factcheck} | 토큰:${tokensTotal.toLocaleString()}(in ${metrics.tokensIn || 0}/out ${metrics.tokensOut || 0})${payload.generation.fell_back_to_news ? ' | ⚠️뉴스폴백' : ''}`);
