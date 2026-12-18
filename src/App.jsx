@@ -36,7 +36,7 @@ const coachFetch = (body, ms) => timedPost('/api/coach', body, ms);
    앱 버전 — 코드 변경 시 이 숫자만 올리면
    브라우저 캐시가 자동으로 무효화됩니다
    ────────────────────────────────────────────── */
-const APP_VERSION = '40';
+const APP_VERSION = '41';
 const CACHE_KEY = `ji_news_cache_v${APP_VERSION}`;
 
 /** KST(Asia/Seoul) 기준 오늘 날짜 YYYY-MM-DD.
@@ -232,8 +232,17 @@ async function fetchNewsJson() {
     try {
         const res = await fetch(`${import.meta.env.BASE_URL}news.json?t=${Date.now()}`);
         if (!res.ok) return null;
-        const data = await res.json();
+        let data = await res.json();
         const today = kstDateStr();
+        // 생성기는 전날 낮에 다음 날 지문을 archive/<날짜>.json에 미리 만들어 둔다.
+        // news.json이 아직 어제 것이면 그 파일을 쓴다(날씨는 그날 실행이 붙이므로 이때는 없음).
+        if (data?.date !== today) {
+            try {
+                const r2 = await fetch(`${import.meta.env.BASE_URL}archive/${today}.json?t=${Date.now()}`);
+                const ahead = r2.ok ? await r2.json() : null;
+                if (ahead?.date === today && ahead.articles?.length) data = ahead;
+            } catch { /* 없으면 지난 news.json으로 대체 */ }
+        }
         if (data?.date && Array.isArray(data.articles) && data.articles.length > 0) {
             const articles = normalizeArticles(data);
             if (articles.length === 0) return null;
@@ -1037,7 +1046,7 @@ function NewsFeed({ news, weather, loading, error, staleDate, entries, archive, 
     // 지난 콘텐츠를 보여 줄 때는 날짜와 무관하게 이미 한 미션이면 완료로 표시
     const doneIds = new Set((staleDate ? entries : todayEntries).map(e => e.newsId));
     // 지금 화면에 없는 지난 지문
-    const past = archive.filter(a => !news.some(n => n.id === a.id));
+    const past = archive.filter(a => a.date < today && !news.some(n => n.id === a.id));   // 미리 만든 내일 지문 제외
     // 배너 완료 여부: 오늘 완료한 항목이 1개라도 있으면 true (놓친 지문을 뒤늦게 한 것은 제외)
     const isTodayDone = todayEntries.some(e => !past.some(a => a.id === e.newsId));
 

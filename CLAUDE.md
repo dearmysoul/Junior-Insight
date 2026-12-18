@@ -28,8 +28,8 @@
 ### STEP 1: 오늘 날짜(UTC) 확인
 
 ```
-TODAY=$(date -u +%Y-%m-%d)
-DOW=$(date -u +%u)   # 1=월 … 7=일
+TODAY=$(TZ=Asia/Seoul date +%Y-%m-%d)   # 앱·생성기와 같은 KST 기준
+DOW=$(TZ=Asia/Seoul date +%u)   # 1=월 … 7=일
 ```
 
 ### STEP 2: 라이브 news.json 가져오기 (웹 fetch, 토큰 불필요)
@@ -41,7 +41,7 @@ DOW=$(date -u +%u)   # 1=월 … 7=일
 
 | # | 점검 | 정상 | 이상 시 의미 |
 |---|---|---|---|
-| 1 | `data.date === TODAY(UTC)` | 오늘 날짜 | 오늘 파이프라인이 아직 안 돌았거나 실패 |
+| 1 | `data.date === TODAY(KST)`, 아니면 `https://junior-insight.vercel.app/archive/TODAY.json`이 있음 | 둘 중 하나 | 전날 낮 예약 실행이 실패해 오늘 지문이 없음 |
 | 2 | `data.source !== "cowork-search"` | 아님 | **옛 뉴스 루틴이 되살아나 덮어씀** (긴급) |
 | 3 | `data.weather` 존재 (emoji·summary) | 있음 | 날씨 배너가 안 뜸 |
 | 4 | 매일 `subject_of_day` 존재 또는 첫 기사 `type==="lesson"` (평일=교과, 주말=일반상식 예술·금융) | 있음 | 지문 대신 뉴스 폴백됨(키/팩트체크 확인 필요) |

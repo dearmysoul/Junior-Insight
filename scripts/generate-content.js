@@ -10,7 +10,8 @@
  */
 
 import { writeFileSync, mkdirSync, readFileSync } from 'fs';
-import { archivePayload, rebuildIndex } from './archive.js';
+import { archivePayload, rebuildIndex, readArchived } from './archive.js';
+const WEEKDAY_KOR_SHORT = ['일', '월', '화', '수', '목', '금', '토'];
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import Anthropic from '@anthropic-ai/sdk';
@@ -395,47 +396,49 @@ export function pickFreshTopic(subject, topicPool, ledger, fallback) {
     return best;
 }
 
-async function main() {
-    const now = new Date();
-    const today = kstDateStr(now);   // KST 기준 날짜(요일 편성과 동일 기준)
-    // FORCE_SUBJECT 있으면 요일 무관하게 그 교과 강제(수동 테스트). 없거나 미온보딩이면 요일 편성.
-    const forced = (process.env.FORCE_SUBJECT || '').trim();
-    const plan = (forced && planForSubject(forced, now)) || pickPlan(now);
+/** 그 날짜(KST) 지문 1편을 만든다. 오늘 것이 실패하면 뉴스로 대신하고, 내일 것이 실패하면 null(다음 실행이 다시 시도). */
+async function buildDay(dateStr, ledger, forced) {
+    const at = new Date(`${dateStr}T12:00:00+09:00`);   // 요일·단원 회전을 그 날짜 기준으로
+    const isToday = dateStr === kstDateStr(new Date());
+    const plan = (forced && planForSubject(forced, at)) || pickPlan(at);
     if (forced) console.log(`🔧 FORCE_SUBJECT="${forced}" → ${plan.mode}${plan.subject ? ` · ${plan.subject}` : ''}`);
-    console.log(`📅 ${today} (${plan.weekday}) → ${plan.mode}${plan.subject ? ` · ${plan.subject}` : ''}`);
+    console.log(`📅 ${dateStr} (${plan.weekday}) → ${plan.mode}${plan.subject ? ` · ${plan.subject}` : ''}`);
 
     let weather = null, articles = null, subjectOfDay = null;
     const metrics = {};   // 생성 모니터링(모델·토큰·팩트체크 결과)
-    const ledger = loadLedger();   // 과거 지문 원장(중복 방지)
 
     if (plan.mode === 'lesson') {
         // 소재를 과거에 가장 덜 쓴 것으로 재선택(결정적 회전이 만드는 반복 차단)
         const topic = pickFreshTopic(plan.subject, plan.items.map((i) => i.topic), ledger, plan.topic);
         applyItem(plan, plan.items.find((i) => i.topic === topic));
         const pastForSubject = ledger.filter((e) => e.subject === plan.subject);
-        const lesson = await generateLesson(plan, today, metrics, pastForSubject);
+        const lesson = await generateLesson(plan, dateStr, metrics, pastForSubject);
         if (lesson) {
             subjectOfDay = plan.subject;
-            // 교과가 통과하면 지문만 제공(뉴스는 붙이지 않는다). 날씨 배너만 별도 조회.
+            // 교과가 통과하면 지문만 제공(뉴스는 붙이지 않는다). 날씨 배너는 오늘 것일 때만.
             articles = [lesson];
-            try { weather = await fetchWeather(); } catch { weather = null; }
+            if (isToday) { try { weather = await fetchWeather(); } catch { weather = null; } }
             // 중복 방지 원장에 기록(과거 지문 재출력 금지)
-            ledger.push({ date: today, subject: plan.subject, unit_code: plan.unit.code, topic: plan.topic, title: lesson.title_kor, anchor: (lesson.factcheck && lesson.factcheck.anchor) || '' });
+            ledger.push({ date: dateStr, subject: plan.subject, unit_code: plan.unit.code, topic: plan.topic, title: lesson.title_kor, anchor: (lesson.factcheck && lesson.factcheck.anchor) || '' });
             saveLedger(ledger);
             console.log(`📘 교과 생성 완료 — ${plan.subject} · ${plan.unit.code} · 소재:${plan.topic} (지문만) | 원장 ${ledger.length}건`);
-        } else {
+        } else if (isToday) {
             console.log('↩️ 교과 생성 불가(키 미등록/검증 실패) → 뉴스 폴백');
+        } else {
+            console.log('↩️ 내일 지문 생성 불가 → 다음 실행에서 다시 시도');
+            return null;
         }
     }
 
     if (!articles) {
+        if (!isToday) return null;   // 뉴스는 그날 것이어야 하므로 미리 만들지 않는다
         // 교과 미통과 → 이때만 뉴스 노출. 선정된 뉴스에 Haiku로 아이용 본문을 붙인다.
         const nb = await buildNews();
         weather = nb.weather;
         articles = await summarizeNews(nb.articles, metrics);
     }
 
-    const payload = { fetchedAt: new Date().toISOString(), date: today, weekday: plan.weekday, weather, articles };
+    const payload = { fetchedAt: new Date().toISOString(), date: dateStr, weekday: plan.weekday, weather, articles };
     if (subjectOfDay) payload.subject_of_day = subjectOfDay;
 
     // 생성 모니터링 메타 — 앱은 무시, CLAUDE.md 감시 루틴/운영자가 팩트체크·비용 확인용.
@@ -451,20 +454,64 @@ async function main() {
         ...(metrics.newsModel ? { news_model: metrics.newsModel } : {}),
         tokens: { input: metrics.tokensIn || 0, output: metrics.tokensOut || 0, total: tokensTotal },
         ...(metrics.issues && metrics.issues.length ? { factcheck_issues: metrics.issues } : {}),
+        generated_at: new Date().toISOString(),
     };
+    console.log(`📊 모니터링 ${dateStr} — 팩트체크:${payload.generation.factcheck} | 토큰:${tokensTotal.toLocaleString()}(in ${metrics.tokensIn || 0}/out ${metrics.tokensOut || 0})${payload.generation.fell_back_to_news ? ' | ⚠️뉴스폴백' : ''}`);
+    return payload;
+}
 
+/**
+ * GitHub 예약 실행은 몇 시간에서 반나절씩 늦는다. 그래서 낮에 '내일' 지문을 미리 만들어
+ * public/archive/<내일>.json에 두고, 앱은 news.json이 아직 어제 것이면 그 파일을 읽는다.
+ * TARGET_DAY: auto(기본, 오늘·내일 중 없는 것을 만든다) | today | tomorrow
+ */
+async function main() {
+    const now = new Date();
+    const today = kstDateStr(now);
+    const tomorrow = kstDateStr(new Date(now.getTime() + 86400000));
+    const forced = (process.env.FORCE_SUBJECT || '').trim();
+    const target = (process.env.TARGET_DAY || 'auto').trim();
+    const targets = target === 'today' ? [today]
+        : target === 'tomorrow' ? [tomorrow]
+        : forced ? [today]   // 교과 강제 시험은 오늘 것으로
+        : [today, tomorrow].filter((d) => !readArchived(d));
+    console.log(`🎯 생성 대상: ${targets.join(', ') || '없음(오늘·내일 지문 모두 준비됨)'}`);
+
+    const ledger = loadLedger();   // 과거 지문 원장(중복 방지)
     const outPath = join(__dirname, '..', 'public', 'news.json');
     mkdirSync(dirname(outPath), { recursive: true });
-    // 덮어쓰기 전에 이전 지문을 보관(그사이 손으로 고친 내용까지 남는다), 이어서 오늘 것도 보관.
-    // 보관에 실패해도 오늘 콘텐츠는 나가야 한다.
+    let prev = null;
+    try { prev = JSON.parse(readFileSync(outPath, 'utf-8')); } catch { /* 이전 파일 없음 */ }
+
+    let todayPayload = null;
+    for (const d of targets) {
+        const p = await buildDay(d, ledger, forced);
+        if (!p) continue;
+        try { archivePayload(p); } catch (e) { console.warn('⚠️ 지문 보관 실패:', e && e.message); }
+        if (d === today) todayPayload = p;
+    }
+
+    // news.json은 항상 '오늘' 것. 새로 안 만들었으면 미리 만들어 둔 오늘 지문을 꺼내고 날씨만 새로 붙인다.
+    if (!todayPayload && prev?.date !== today) {
+        const saved = readArchived(today);
+        if (saved) {
+            let weather = null;
+            try { weather = await fetchWeather(); } catch { weather = null; }
+            todayPayload = { fetchedAt: new Date().toISOString(), weekday: WEEKDAY_KOR_SHORT[new Date(`${today}T12:00:00+09:00`).getUTCDay()], ...saved, weather };
+            if (saved.articles[0]?.subject) todayPayload.subject_of_day = saved.articles[0].subject;
+        }
+    }
     try {
-        try { archivePayload(JSON.parse(readFileSync(outPath, 'utf-8'))); } catch { /* 이전 파일 없음 */ }
-        archivePayload(payload);
+        // 덮어쓰기 전에 이전 지문을 보관(그사이 손으로 고친 내용까지 남는다)
+        if (todayPayload && prev && prev.date !== today) archivePayload(prev);
         console.log(`🗂️ 지난 지문 보관함 — ${rebuildIndex()}편`);
     } catch (e) { console.warn('⚠️ 지문 보관 실패:', e && e.message); }
-    writeFileSync(outPath, JSON.stringify(payload, null, 2), 'utf-8');
-    console.log(`✅ news.json 저장 — ${articles.length}개 (${articles[0]?.type})${weather ? ` + 날씨 배너` : ''}`);
-    console.log(`📊 모니터링 — 팩트체크:${payload.generation.factcheck} | 토큰:${tokensTotal.toLocaleString()}(in ${metrics.tokensIn || 0}/out ${metrics.tokensOut || 0})${payload.generation.fell_back_to_news ? ' | ⚠️뉴스폴백' : ''}`);
+    if (todayPayload) {
+        writeFileSync(outPath, JSON.stringify(todayPayload, null, 2), 'utf-8');
+        console.log(`✅ news.json 저장 — ${today} ${todayPayload.articles.length}개 (${todayPayload.articles[0]?.type})${todayPayload.weather ? ' + 날씨 배너' : ''}`);
+    } else {
+        console.log(`ℹ️ news.json 그대로 (${prev?.date || '없음'})`);
+    }
 }
 
 // 직접 실행 시에만 구동
