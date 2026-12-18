@@ -2,15 +2,20 @@ name: Daily Content Generate
 
 on:
   schedule:
-    # 매일 03:17 (KST) = UTC 18:17 (전날). GitHub 예약 실행은 몇 시간씩 늦어지므로
-    # 등교 전에 올라오도록 새벽으로 당기고, 예약이 몰리는 정각을 피한다.
-    - cron: '17 18 * * *'
+    # 매일 09:17 (KST) = UTC 00:17. GitHub 예약 실행은 반나절까지 늦어지므로(12/16에 14시간)
+    # 이때 '내일' 지문을 미리 만들어 둔다. 늦어도 자정 전후에는 준비되고, 앱이 날짜에 맞춰 꺼내 쓴다.
+    # 예약이 몰리는 정각은 피한다.
+    - cron: '17 0 * * *'
   workflow_dispatch: # 수동 실행 버튼 + 교과 강제 옵션
     inputs:
       subject:
         description: '강제 교과 (비우면 요일 편성). 예: 국어 · 비문학 / 사회 / 과학 / 역사 / 국어 · 문학'
         required: false
         default: ''
+      target_day:
+        description: '만들 날짜: auto(오늘·내일 중 없는 것) / today / tomorrow'
+        required: false
+        default: 'auto'
 
 permissions:
   contents: write
@@ -79,6 +84,7 @@ jobs:
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           FORCE_SUBJECT: ${{ inputs.subject }}
+          TARGET_DAY: ${{ inputs.target_day || 'auto' }}
         run: node scripts/generate-content.js
 
       - name: Commit news.json if changed

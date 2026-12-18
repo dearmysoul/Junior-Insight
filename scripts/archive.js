@@ -13,8 +13,13 @@ export function archivePayload(payload) {
     const lessons = (payload.articles || []).filter((a) => a.type === 'lesson' && (a.summary_kor || '').length >= MIN_CHARS);
     if (!lessons.length) return false;
     mkdirSync(DIR, { recursive: true });
-    writeFileSync(join(DIR, `${payload.date}.json`), JSON.stringify({ date: payload.date, articles: lessons }, null, 2), 'utf-8');
+    writeFileSync(join(DIR, `${payload.date}.json`), JSON.stringify({ date: payload.date, articles: lessons, ...(payload.generation ? { generation: payload.generation } : {}) }, null, 2), 'utf-8');
     return true;
+}
+
+/** 보관된 그 날짜 지문({date, articles, generation?}). 없으면 null. */
+export function readArchived(date) {
+    try { return JSON.parse(readFileSync(join(DIR, `${date}.json`), 'utf-8')); } catch { return null; }
 }
 
 /** 날짜별 파일을 훑어 목록을 다시 만든다(최신순). */
