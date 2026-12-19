@@ -89,5 +89,18 @@
       "date": "2026-12-18",
       "importance": 100
     }
-  ]
+  ],
+  "generation": {
+    "mode": "lesson",
+    "subject": "사회",
+    "factcheck": "verified",
+    "fell_back_to_news": false,
+    "model": "claude-opus-4-8",
+    "chars": 1095,
+    "tokens": {
+      "input": 13854,
+      "output": 4067,
+      "total": 17921
+    }
+  }
 }
